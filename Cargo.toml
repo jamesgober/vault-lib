@@ -1,0 +1,110 @@
+[package]
+name = "vault-lib"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0 OR MIT"
+readme = "README.md"
+description = "In-memory secrets container and vault for Rust programs, not a client for any server. Secrets are redacted in logs, wiped on drop, page-locked, kept out of crash dumps and forked children, and optionally sealed or encrypted between reads. No required dependencies; close to drop-in for secrecy."
+keywords = ["secret", "in-memory", "secrecy", "zeroize", "mlock"]
+categories = ["cryptography", "memory-management", "no-std"]
+homepage = "https://github.com/jamesgober/vault-lib"
+repository = "https://github.com/jamesgober/vault-lib"
+documentation = "https://docs.rs/vault-lib"
+authors = ["James Gober <me@jamesgober.com>"]
+exclude = ["/.github", "/ci", "/perf", "/loom", "/.editorconfig"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["std"]
+# Page locking, crash-dump and fork exclusion, and `std::error::Error`.
+# Without it the crate is `no_std` + `alloc`: secrets are still redacted and
+# wiped, but nothing is asked of the operating system.
+std = []
+# `Deserialize` for secrets, and `Serialize` for types that opt in.
+serde = ["dep:serde"]
+# `zeroize::Zeroize` for secrets, and `Zeroized<T>` to hold a type that only
+# implements `Zeroize`.
+zeroize = ["dep:zeroize"]
+# HKDF for the vault's derived keys, from the `crypt-io` crate. Needs Rust
+# 1.85, which is `crypt-io`'s own minimum.
+crypt-io = ["std", "dep:crypt-io"]
+
+[dependencies]
+serde = { version = "1.0.185", optional = true, default-features = false, features = ["alloc"] }
+zeroize = { version = "1.7", optional = true, default-features = false, features = ["alloc"] }
+crypt-io = { version = "1.12", optional = true, default-features = false, features = ["kdf-hkdf"] }
+
+[dev-dependencies]
+serde = { version = "1.0.185", features = ["derive"] }
+serde_json = "1"
+
+[[test]]
+name = "serde"
+required-features = ["serde", "std"]
+
+[[test]]
+name = "zeroize"
+required-features = ["zeroize"]
+
+[[test]]
+name = "sealed"
+required-features = ["std"]
+
+[[test]]
+name = "encrypted"
+required-features = ["std"]
+
+[[test]]
+name = "vault"
+required-features = ["std"]
+
+[[test]]
+name = "vault_model"
+required-features = ["std"]
+
+[[test]]
+name = "vault_threads"
+required-features = ["std"]
+
+[[example]]
+name = "basic"
+required-features = ["std"]
+
+[[example]]
+name = "vault"
+required-features = ["std"]
+
+[[example]]
+name = "sealed"
+required-features = ["std"]
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+unreachable = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

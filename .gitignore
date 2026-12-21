@@ -1,0 +1,10 @@
+/target/
+/perf/target/
+/loom/target/
+/perf/Cargo.lock
+/.vscode
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+.env
+Cargo.lock

@@ -1,0 +1,16 @@
+# Model checking for the vault's lock-free read path. Not part of the
+# published crate: it builds `src/vault/gate.rs` against loom's atomics and
+# tries every interleaving of a few small scenarios.
+#
+#   cargo test --manifest-path loom/Cargo.toml --release
+
+[package]
+name = "vault-lib-loom"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+loom = "0.7"
+
+[workspace]

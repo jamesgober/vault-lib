@@ -1,0 +1,1467 @@
+//! A vault of named secrets.
+
+mod cache;
+mod gate;
+#[cfg(feature = "crypt-io")]
+mod hkdf;
+mod seams;
+mod sync;
+
+use core::any::{Any, TypeId};
+use core::fmt;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
+
+#[cfg(feature = "crypt-io")]
+#[cfg_attr(docsrs, doc(cfg(feature = "crypt-io")))]
+pub use self::hkdf::{HkdfSha256, HkdfSha512};
+pub use self::seams::{Clock, Event, EventKind, Kdf, KdfError, Observer, Store, StoreError};
+
+use self::gate::{Gate, Readers, Ticket};
+use self::seams::Monotonic;
+use crate::ct::ct_eq;
+use crate::secret::{ExposeSecret, ExposeSecretMut, Secret, SecretBytes};
+use crate::wipe::Wipe;
+use crate::{Error, Protection};
+
+/// What an entry holds: a `Secret<T>` with its type erased.
+type Stored = Box<dyn Any + Send + Sync>;
+/// Reads an entry's value as bytes.
+type View = fn(&Stored) -> &[u8];
+type Map = HashMap<Arc<str>, Arc<Entry>>;
+
+/// Reader slots per vault. A thread beyond this many shares a slot with
+/// another, or falls back to a counter on the entry.
+const SLOTS: usize = 64;
+/// Independent maps the names are spread over.
+const SHARDS: usize = 16;
+
+fn view_str(stored: &Stored) -> &[u8] {
+    stored
+        .downcast_ref::<Secret<str>>()
+        .map_or(&[], |s| s.expose_secret().as_bytes())
+}
+
+fn view_bytes(stored: &Stored) -> &[u8] {
+    stored
+        .downcast_ref::<Secret<[u8]>>()
+        .map_or(&[], |s| s.expose_secret())
+}
+
+/// The byte view for a secret of type `T`, if it is text or bytes.
+fn view_of<T: ?Sized + 'static>() -> Option<View> {
+    let kind = TypeId::of::<T>();
+    if kind == TypeId::of::<str>() {
+        Some(view_str)
+    } else if kind == TypeId::of::<[u8]>() {
+        Some(view_bytes)
+    } else {
+        None
+    }
+}
+
+/// A small number that differs between threads, to pick a reader slot.
+fn hint() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::thread_local! {
+        static HINT: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    HINT.try_with(|hint| *hint).unwrap_or(0)
+}
+
+struct Entry {
+    name: Arc<str>,
+    gate: Gate<Stored>,
+    /// The `T` of the `Secret<T>` inside.
+    kind: TypeId,
+    view: Option<View>,
+    private: bool,
+    once: bool,
+    /// Set by whoever uses up a one-time entry.
+    used: AtomicBool,
+    /// When the entry stops being valid, on the vault's clock.
+    deadline: Option<Duration>,
+}
+
+struct Shared {
+    shards: Box<[RwLock<Map>]>,
+    readers: Readers,
+    clock: Box<dyn Clock>,
+    observer: Option<Box<dyn Observer>>,
+    store: Option<Box<dyn Store>>,
+    strict: bool,
+}
+
+/// FNV-1a over the name. It only spreads names over the vault's maps
+/// and the per-thread slots; each map hashes the name again with the
+/// standard keyed hasher.
+fn spread(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in name.as_bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+impl Shared {
+    /// What tells this vault's remembered entries from another's. A
+    /// later vault can reuse the address, but by then every entry of
+    /// this one is closed, and a closed entry is never trusted.
+    fn id(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    fn shard(&self, name: &str) -> &RwLock<Map> {
+        &self.shards[(spread(name) % self.shards.len() as u64) as usize]
+    }
+
+    fn emit(&self, kind: EventKind, name: &str) {
+        if let Some(observer) = &self.observer {
+            observer.on_event(&Event { kind, name });
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Arc<Entry>> {
+        self.shard(name)
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .cloned()
+    }
+
+    /// Hand an entry back to this thread's memory of names.
+    fn remember(&self, entry: Arc<Entry>) {
+        if entry.gate.is_open() {
+            cache::put(self.id(), spread(&entry.name), entry);
+        }
+    }
+
+    /// Look `name` up in the map and, before letting go of the map,
+    /// announce a reader of the entry found.
+    ///
+    /// Doing both under the map's read lock is what keeps a replaced
+    /// entry from ever looking like a missing one. A replacement puts
+    /// the new entry in the map, under the write lock, before it closes
+    /// the old one. So the entry found here cannot be closed by a
+    /// replacement until the lock is let go, and by then the reader is
+    /// announced and the value stays until it leaves. Looking up first
+    /// and announcing afterwards leaves a gap, and a writer that
+    /// replaces the entry in a loop can land in that gap as many times
+    /// in a row as a reader cares to retry.
+    ///
+    /// An entry that is in the map and already closed is on its way
+    /// out, by removal, expiry or use, and counts as not found.
+    fn admit(&self, name: &str) -> Result<(Arc<Entry>, Ticket), Error> {
+        let (entry, entered) = {
+            let map = self
+                .shard(name)
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = map.get(name).cloned().ok_or(Error::NotFound)?;
+            let entered = entry.gate.try_enter(&self.readers, hint());
+            (entry, entered)
+        };
+        // A value this reader ended up being the last out of is
+        // dropped here, after the lock, since dropping it runs code
+        // the vault does not know.
+        match entered {
+            Ok(ticket) => Ok((entry, ticket)),
+            Err(leftover) => {
+                drop(leftover);
+                Err(Error::NotFound)
+            }
+        }
+    }
+
+    /// Find `name` and run `attempt` on its entry, and return the entry
+    /// with the result.
+    ///
+    /// `attempt` is given a place that may hold a ticket: this reader,
+    /// already announced. It uses that one in preference to announcing
+    /// itself again, and whatever it leaves there is handed back.
+    ///
+    /// The entry this thread remembers for the name is tried first,
+    /// with no lock and no ticket. If it turns out to be gone, `attempt`
+    /// is run once more on what the map holds, see
+    /// [`admit`](Self::admit).
+    fn resolve<R>(
+        &self,
+        name: &str,
+        mut attempt: impl FnMut(&Arc<Entry>, &mut Option<Ticket>) -> Result<R, Error>,
+    ) -> Result<(R, Arc<Entry>), Error> {
+        if let Some(entry) = cache::take(self.id(), spread(name), name) {
+            if entry.gate.is_open() {
+                let tried = self
+                    .check_deadline(&entry)
+                    .and_then(|()| attempt(&entry, &mut None));
+                match tried {
+                    Ok(value) => return Ok((value, entry)),
+                    // Closed or used up since it was remembered. The
+                    // map knows what the name holds now.
+                    Err(Error::NotFound) => {}
+                    Err(error) => {
+                        self.remember(entry);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let (entry, ticket) = self.admit(name)?;
+        let mut pin = Some(ticket);
+        let tried = self
+            .check_deadline(&entry)
+            .and_then(|()| attempt(&entry, &mut pin));
+        if let Some(ticket) = pin {
+            entry.gate.leave(&self.readers, ticket);
+        }
+        match tried {
+            Ok(value) => Ok((value, entry)),
+            Err(error) => {
+                self.remember(entry);
+                Err(error)
+            }
+        }
+    }
+
+    /// As [`resolve`](Self::resolve), for callers that do not keep the
+    /// entry.
+    fn by_name<R>(
+        &self,
+        name: &str,
+        attempt: impl FnMut(&Arc<Entry>, &mut Option<Ticket>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let (value, entry) = self.resolve(name, attempt)?;
+        self.remember(entry);
+        Ok(value)
+    }
+
+    /// Take `entry` out of its map, unless the name already holds a
+    /// newer entry.
+    fn unlink(&self, entry: &Arc<Entry>) {
+        let mut map = self
+            .shard(&entry.name)
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map
+            .get(&*entry.name)
+            .is_some_and(|held| Arc::ptr_eq(held, entry))
+        {
+            let _ = map.remove(&*entry.name);
+        }
+    }
+
+    /// Close an entry and take it out of its map.
+    fn retire(&self, entry: &Arc<Entry>) -> bool {
+        let closed = entry.gate.close(&self.readers);
+        self.unlink(entry);
+        closed
+    }
+
+    fn is_expired(&self, entry: &Entry) -> bool {
+        entry
+            .deadline
+            .is_some_and(|deadline| self.clock.now() >= deadline)
+    }
+
+    /// Fail with `Expired` if the entry's time is up, retiring it.
+    fn check_deadline(&self, entry: &Arc<Entry>) -> Result<(), Error> {
+        if !self.is_expired(entry) {
+            return Ok(());
+        }
+        if self.retire(entry) {
+            self.emit(EventKind::Expired, &entry.name);
+        }
+        Err(Error::Expired)
+    }
+
+    /// Run `f` on the stored value, as the reader `pin` announced if
+    /// there is one, or as a new one.
+    fn peek<R>(
+        &self,
+        entry: &Entry,
+        pin: &mut Option<Ticket>,
+        f: impl FnOnce(&Stored) -> R,
+    ) -> Result<R, Error> {
+        let ticket = match pin.take() {
+            Some(ticket) => ticket,
+            None => entry
+                .gate
+                .enter(&self.readers, hint())
+                .ok_or(Error::NotFound)?,
+        };
+        Ok(entry.gate.read_with(&self.readers, ticket, f))
+    }
+
+    /// Run `f` on the stored value. A one-time entry is used up by this.
+    fn use_stored<R>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+        f: impl FnOnce(&Stored) -> R,
+    ) -> Result<R, Error> {
+        if entry.once && entry.used.swap(true, Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        let result = self.peek(entry, pin, f);
+        if entry.once {
+            let _ = self.retire(entry);
+        }
+        result
+    }
+
+    /// Whether the entry may be fetched as a `T`.
+    fn check_fetch<T: ?Sized + 'static>(entry: &Entry) -> Result<(), Error> {
+        if entry.private {
+            return Err(Error::Private);
+        }
+        if entry.kind != TypeId::of::<T>() {
+            return Err(Error::WrongType);
+        }
+        Ok(())
+    }
+
+    /// Read the entry as a `T`. `f` is left in place if the entry turns
+    /// out to be gone, so the caller can try another entry with it.
+    fn read<T, R, F>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+        f: &mut Option<F>,
+    ) -> Result<R, Error>
+    where
+        T: ?Sized + Wipe + 'static,
+        F: FnOnce(&T) -> R,
+    {
+        Self::check_fetch::<T>(entry)?;
+        let result = self.use_stored(entry, pin, |stored| {
+            let secret = stored.downcast_ref::<Secret<T>>()?;
+            let f = f.take()?;
+            Some(f(secret.expose_secret()))
+        })?;
+        let value = result.ok_or(Error::WrongType)?;
+        self.emit(EventKind::Read, &entry.name);
+        Ok(value)
+    }
+
+    /// Keep the entry's secret readable for a guard.
+    fn hold<T: ?Sized + 'static>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+    ) -> Result<Hold, Error> {
+        Self::check_fetch::<T>(entry)?;
+        let hold = if entry.once {
+            Hold::Owned(self.take_stored(entry, pin)?)
+        } else {
+            let ticket = match pin.take() {
+                Some(ticket) => ticket,
+                None => entry
+                    .gate
+                    .enter(&self.readers, hint())
+                    .ok_or(Error::NotFound)?,
+            };
+            Hold::Ticket(Some(ticket))
+        };
+        self.emit(EventKind::Read, &entry.name);
+        Ok(hold)
+    }
+
+    /// Move the stored value out of the vault.
+    fn take_stored(&self, entry: &Arc<Entry>, pin: &mut Option<Ticket>) -> Result<Stored, Error> {
+        if entry.once && entry.used.swap(true, Ordering::SeqCst) {
+            return Err(Error::NotFound);
+        }
+        let (taken, open) = match pin.take() {
+            // Already inside as a reader: close the entry behind it and
+            // leave with the value, unless someone else is inside too.
+            Some(ticket) => {
+                let _ = entry.gate.close(&self.readers);
+                (entry.gate.leave_taking(&self.readers, ticket), true)
+            }
+            None => {
+                let open = entry.gate.is_open();
+                (entry.gate.take(&self.readers), open)
+            }
+        };
+        self.unlink(entry);
+        match taken {
+            Some(stored) => Ok(stored),
+            None if open => Err(Error::InUse),
+            None => Err(Error::NotFound),
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Threads that read by name may still remember entries. Close
+        // them all, so every secret is wiped now and not when those
+        // threads move on.
+        for shard in self.shards.iter_mut() {
+            let map = shard.get_mut().unwrap_or_else(PoisonError::into_inner);
+            for (_, entry) in map.drain() {
+                let _ = entry.gate.close(&self.readers);
+            }
+        }
+    }
+}
+
+/// A set of named secrets that many threads can use at once.
+///
+/// A vault keeps secrets by name so the rest of a program can ask for
+/// "the database password" without holding it. Each entry is a
+/// [`Secret`], with all that brings, plus a lifetime:
+///
+/// | Lifetime | Made with | Ends |
+/// |---|---|---|
+/// | Process | [`insert`](Self::insert) | when removed, or with the vault |
+/// | One-time | [`entry().once()`](EntryBuilder::once) | at its first use |
+/// | Timed | [`entry().expires_in()`](EntryBuilder::expires_in) | when the time is up |
+/// | Scoped | [`scoped`](Self::scoped) | when the returned [`Scope`] is dropped |
+/// | Saved | [`entry().saved()`](EntryBuilder::saved) | as above; also written to the [`Store`] |
+///
+/// An entry can also be [private](EntryBuilder::private): it can be
+/// matched against and used to derive keys, and never fetched.
+///
+/// ```
+/// use vault_lib::{SecretString, Vault};
+///
+/// let vault = Vault::new();
+/// vault.insert("db.password", SecretString::from("hunter2"))?;
+///
+/// // Use it in place.
+/// let length = vault.with("db.password", |password: &str| password.len())?;
+/// assert_eq!(length, 7);
+///
+/// // Check a presented value without fetching the stored one.
+/// assert!(vault.matches("db.password", "hunter2")?);
+/// # Ok::<(), vault_lib::Error>(())
+/// ```
+///
+/// # Threads
+///
+/// `Vault` is `Send` and `Sync`, and [`clone`](Clone::clone) gives
+/// another handle to the same vault. Reading does not take a lock on the
+/// secret. The first time a thread reads a name it finds the entry in
+/// one of sixteen maps, under a shared lock; it then remembers the entry
+/// (up to sixteen names per thread), and later reads of that name take
+/// no lock and write to no memory another reader writes to. A
+/// [`Handle`] skips the name altogether.
+///
+/// # When a secret goes away
+///
+/// Removing an entry, or its time running out, closes it to new readers
+/// at once. The secret is wiped as soon as the last reader already
+/// inside has finished, which for [`with`](Self::with) is when its
+/// closure returns and for a [`Guard`] when the guard is dropped. Nothing
+/// waits, so it is safe to remove an entry from inside a read of it.
+#[derive(Clone)]
+pub struct Vault {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vault")
+            .field("entries", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vault {
+    /// An empty vault with the default clock, no observer and no store.
+    ///
+    /// ```
+    /// let vault = vault_lib::Vault::new();
+    /// assert!(vault.is_empty());
+    /// ```
+    #[must_use]
+    pub fn new() -> Self {
+        Self::builder().build()
+    }
+
+    /// Start a vault with a clock, an observer, a store or strict mode.
+    ///
+    /// ```
+    /// use vault_lib::{Event, Vault};
+    ///
+    /// let vault = Vault::builder()
+    ///     .observer(|event: &Event<'_>| println!("{:?} {}", event.kind, event.name))
+    ///     .build();
+    /// # let _ = vault;
+    /// ```
+    pub fn builder() -> VaultBuilder {
+        VaultBuilder {
+            clock: None,
+            observer: None,
+            store: None,
+            strict: false,
+        }
+    }
+
+    /// Add a secret that lives until it is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`] if the name is taken. In a
+    /// [strict](VaultBuilder::strict) vault, [`Error::LockRefused`] or
+    /// [`Error::LockUnsupported`] if the secret's memory is not locked.
+    ///
+    /// ```
+    /// use vault_lib::{SecretBytes, SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("api.token", SecretString::from("s3cr3t"))?;
+    /// vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+    /// assert_eq!(vault.len(), 2);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn insert<T>(&self, name: &str, secret: Secret<T>) -> Result<(), Error>
+    where
+        T: ?Sized + Wipe + Send + Sync + 'static,
+    {
+        self.entry(name).insert(secret)
+    }
+
+    /// Start an entry with options: one-time, timed, private, saved, or
+    /// replacing what is there.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use vault_lib::{SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault
+    ///     .entry("session.token")
+    ///     .expires_in(Duration::from_secs(900))
+    ///     .private()
+    ///     .insert(SecretString::from("7f3a9c"))?;
+    /// assert!(vault.matches("session.token", "7f3a9c")?);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn entry<'a>(&'a self, name: &'a str) -> EntryBuilder<'a> {
+        EntryBuilder {
+            vault: self,
+            name,
+            private: false,
+            once: false,
+            saved: false,
+            replace: false,
+            ttl: None,
+        }
+    }
+
+    /// Add a secret that is removed when the returned [`Scope`] is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// As for [`insert`](Self::insert).
+    ///
+    /// ```
+    /// use vault_lib::{SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// {
+    ///     let _scope = vault.scoped("request.token", SecretString::from("abc"))?;
+    ///     assert!(vault.contains("request.token"));
+    /// }
+    /// assert!(!vault.contains("request.token"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn scoped<T>(&self, name: &str, secret: Secret<T>) -> Result<Scope, Error>
+    where
+        T: ?Sized + Wipe + Send + Sync + 'static,
+    {
+        self.entry(name).scoped(secret)
+    }
+
+    /// Use a secret in place.
+    ///
+    /// The type is the secret's value type: `str` for a
+    /// [`SecretString`](crate::SecretString), `[u8]` for
+    /// [`SecretBytes`], and so on. A one-time entry is used up.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::Expired`], [`Error::Private`], or
+    /// [`Error::WrongType`] if the entry holds another type.
+    ///
+    /// ```
+    /// use vault_lib::{SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("db.password", SecretString::from("hunter2"))?;
+    /// let first = vault.with("db.password", |p: &str| p.as_bytes()[0])?;
+    /// assert_eq!(first, b'h');
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn with<T, R>(&self, name: &str, f: impl FnOnce(&T) -> R) -> Result<R, Error>
+    where
+        T: ?Sized + Wipe + 'static,
+    {
+        let shared = &*self.shared;
+        let mut f = Some(f);
+        shared.by_name(name, |entry, pin| shared.read(entry, pin, &mut f))
+    }
+
+    /// Borrow a secret for as long as the returned [`Guard`] lives.
+    ///
+    /// If the entry is removed meanwhile, the guard stays valid and the
+    /// secret is wiped when the guard is dropped. A one-time entry is
+    /// moved into the guard.
+    ///
+    /// # Errors
+    ///
+    /// As for [`with`](Self::with).
+    ///
+    /// ```
+    /// use vault_lib::{ExposeSecret, SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("db.password", SecretString::from("hunter2"))?;
+    /// let password = vault.get::<str>("db.password")?;
+    /// assert_eq!(password.expose_secret(), "hunter2");
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn get<T>(&self, name: &str) -> Result<Guard<'_, T>, Error>
+    where
+        T: ?Sized + Wipe + 'static,
+    {
+        let shared = &*self.shared;
+        let (hold, entry) = shared.resolve(name, |entry, pin| shared.hold::<T>(entry, pin))?;
+        Ok(Guard {
+            shared,
+            entry: Held::Found(Some(entry)),
+            hold,
+            kind: PhantomData,
+        })
+    }
+
+    /// Remove a secret and return it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`with`](Self::with), and [`Error::InUse`] if another
+    /// thread is reading the entry at that moment: the entry is removed
+    /// all the same, and wiped when that reader finishes.
+    ///
+    /// ```
+    /// use vault_lib::{ExposeSecret, SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("reset.code").once().insert(SecretString::from("481516"))?;
+    /// let code = vault.take::<str>("reset.code")?;
+    /// assert_eq!(code.expose_secret(), "481516");
+    /// assert!(!vault.contains("reset.code"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn take<T>(&self, name: &str) -> Result<Secret<T>, Error>
+    where
+        T: ?Sized + Wipe + 'static,
+    {
+        let shared = &*self.shared;
+        let stored = shared.by_name(name, |entry, pin| {
+            Shared::check_fetch::<T>(entry)?;
+            shared.take_stored(entry, pin)
+        })?;
+        let secret = stored
+            .downcast::<Secret<T>>()
+            .map_err(|_| Error::WrongType)?;
+        shared.emit(EventKind::Read, name);
+        Ok(*secret)
+    }
+
+    /// Resolve a name once, to read the secret many times without
+    /// looking it up again.
+    ///
+    /// # Errors
+    ///
+    /// As for [`with`](Self::with).
+    ///
+    /// ```
+    /// use vault_lib::{SecretBytes, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+    /// let key = vault.handle::<[u8]>("signing.key")?;
+    /// for _ in 0..3 {
+    ///     let sum: u32 = key.with(|k| k.iter().map(|&b| u32::from(b)).sum())?;
+    ///     assert_eq!(sum, 7 * 32);
+    /// }
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn handle<T>(&self, name: &str) -> Result<Handle<T>, Error>
+    where
+        T: ?Sized + Wipe + 'static,
+    {
+        let ((), entry) = self
+            .shared
+            .resolve(name, |entry, _| Shared::check_fetch::<T>(entry))?;
+        Ok(Handle {
+            shared: Arc::clone(&self.shared),
+            entry,
+            kind: PhantomData,
+        })
+    }
+
+    /// Compare a presented value with a stored one, without a
+    /// data-dependent exit and without fetching the stored one.
+    ///
+    /// Works on entries holding text or bytes, private ones included. A
+    /// match uses up a one-time entry; a failed attempt does not, and of
+    /// two matches that arrive together only one is told `true`.
+    ///
+    /// This is for tokens and keys. Passwords belong in a password hash,
+    /// checked by the hashing function.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`], [`Error::Expired`], or [`Error::NotBytes`]
+    /// if the entry is not text or bytes.
+    ///
+    /// ```
+    /// use vault_lib::{SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("api.token").private().insert(SecretString::from("s3cr3t"))?;
+    /// assert!(vault.matches("api.token", "s3cr3t")?);
+    /// assert!(!vault.matches("api.token", "guess")?);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn matches(&self, name: &str, candidate: impl AsRef<[u8]>) -> Result<bool, Error> {
+        let shared = &*self.shared;
+        let candidate = candidate.as_ref();
+        shared.by_name(name, |entry, pin| {
+            let view = entry.view.ok_or(Error::NotBytes)?;
+            let equal = shared.peek(entry, pin, |stored| ct_eq(view(stored), candidate))?;
+            if !equal {
+                shared.emit(EventKind::MatchFailed, name);
+                return Ok(false);
+            }
+            if entry.once {
+                // Only the first to claim a one-time entry has matched it.
+                if entry.used.swap(true, Ordering::SeqCst) {
+                    return Err(Error::NotFound);
+                }
+                let _ = shared.retire(entry);
+            }
+            Ok(true)
+        })
+    }
+
+    /// Derive a key from one or more entries and store it under `name`.
+    ///
+    /// Shorthand for [`entry(name).derive(...)`](EntryBuilder::derive),
+    /// which also takes the entry options.
+    ///
+    /// # Errors
+    ///
+    /// As for [`EntryBuilder::derive`].
+    pub fn derive(
+        &self,
+        name: &str,
+        from: &[&str],
+        label: &[u8],
+        len: usize,
+        kdf: &dyn Kdf,
+    ) -> Result<(), Error> {
+        self.entry(name).derive(from, label, len, kdf)
+    }
+
+    /// Remove an entry. `true` if it was there.
+    ///
+    /// The secret is wiped at once, or when the last reader already
+    /// inside finishes. A saved entry stays in the store; see
+    /// [`erase`](Self::erase).
+    ///
+    /// ```
+    /// use vault_lib::{SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("api.token", SecretString::from("s3cr3t"))?;
+    /// assert!(vault.remove("api.token"));
+    /// assert!(!vault.remove("api.token"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn remove(&self, name: &str) -> bool {
+        let shared = &self.shared;
+        let entry = shared
+            .shard(name)
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+        entry.is_some_and(|entry| entry.gate.close(&shared.readers))
+    }
+
+    /// Remove an entry from the vault and from the store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoStore`] if the vault has no store, [`Error::Store`] if
+    /// the store failed. The entry is removed from the vault either way.
+    pub fn erase(&self, name: &str) -> Result<(), Error> {
+        let _ = self.remove(name);
+        let store = self.shared.store.as_ref().ok_or(Error::NoStore)?;
+        store.delete(name).map_err(|_| Error::Store)
+    }
+
+    /// Bring a saved secret back from the store, as [`SecretBytes`].
+    ///
+    /// It replaces any entry of that name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoStore`], [`Error::Store`], or [`Error::NotFound`] if
+    /// the store has nothing under that name.
+    pub fn load(&self, name: &str) -> Result<(), Error> {
+        let store = self.shared.store.as_ref().ok_or(Error::NoStore)?;
+        let secret = store
+            .load(name)
+            .map_err(|_| Error::Store)?
+            .ok_or(Error::NotFound)?;
+        self.entry(name).replace().insert(secret)
+    }
+
+    /// Whether a usable entry of that name exists.
+    ///
+    /// ```
+    /// let vault = vault_lib::Vault::new();
+    /// assert!(!vault.contains("nothing"));
+    /// ```
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.shared.by_name(name, |_, _| Ok(())).is_ok()
+    }
+
+    /// How many entries the vault holds. Entries whose time is up count
+    /// until they are next touched or [purged](Self::purge_expired).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.shared
+            .shards
+            .iter()
+            .map(|shard| shard.read().unwrap_or_else(PoisonError::into_inner).len())
+            .sum()
+    }
+
+    /// Whether the vault holds no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Remove every entry whose time is up, and return how many.
+    ///
+    /// An expired entry can never be read, but its secret stays in
+    /// memory until something touches it. Call this now and then if
+    /// expired secrets should not linger.
+    ///
+    /// ```
+    /// let vault = vault_lib::Vault::new();
+    /// assert_eq!(vault.purge_expired(), 0);
+    /// ```
+    pub fn purge_expired(&self) -> usize {
+        let shared = &self.shared;
+        let mut purged = 0;
+        for shard in shared.shards.iter() {
+            let expired: Vec<Arc<Entry>> = {
+                let mut map = shard.write().unwrap_or_else(PoisonError::into_inner);
+                let names: Vec<Arc<str>> = map
+                    .values()
+                    .filter(|entry| shared.is_expired(entry))
+                    .map(|entry| Arc::clone(&entry.name))
+                    .collect();
+                names
+                    .iter()
+                    .filter_map(|name| map.remove(&**name))
+                    .collect()
+            };
+            for entry in expired {
+                if entry.gate.close(&shared.readers) {
+                    shared.emit(EventKind::Expired, &entry.name);
+                    purged += 1;
+                }
+            }
+        }
+        purged
+    }
+
+    /// Remove every entry.
+    pub fn clear(&self) {
+        let shared = &self.shared;
+        for shard in shared.shards.iter() {
+            let entries: Vec<Arc<Entry>> = {
+                let mut map = shard.write().unwrap_or_else(PoisonError::into_inner);
+                map.drain().map(|(_, entry)| entry).collect()
+            };
+            for entry in entries {
+                let _ = entry.gate.close(&shared.readers);
+            }
+        }
+    }
+}
+
+/// Settings for a new [`Vault`]. Made by [`Vault::builder`].
+#[must_use]
+pub struct VaultBuilder {
+    clock: Option<Box<dyn Clock>>,
+    observer: Option<Box<dyn Observer>>,
+    store: Option<Box<dyn Store>>,
+    strict: bool,
+}
+
+impl fmt::Debug for VaultBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultBuilder")
+            .field("strict", &self.strict)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultBuilder {
+    /// The clock timed entries are measured on. The default is the
+    /// system's monotonic clock.
+    pub fn clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Some(Box::new(clock));
+        self
+    }
+
+    /// Who is told about reads, expiries, failed matches and refused
+    /// locks. See [`Observer`].
+    pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    /// Where [saved](EntryBuilder::saved) entries are written. See
+    /// [`Store`].
+    pub fn store(mut self, store: impl Store + 'static) -> Self {
+        self.store = Some(Box::new(store));
+        self
+    }
+
+    /// Refuse any secret whose memory is not locked in RAM.
+    ///
+    /// ```
+    /// use vault_lib::{Protection, SecretString, Vault};
+    ///
+    /// let vault = Vault::builder().strict(true).build();
+    /// match vault.insert("api.token", SecretString::from("s3cr3t")) {
+    ///     Ok(()) => assert!(Protection::supported().locked),
+    ///     Err(refused) => println!("not stored: {refused}"),
+    /// }
+    /// ```
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Make the vault.
+    #[must_use]
+    pub fn build(self) -> Vault {
+        let shards = (0..SHARDS).map(|_| RwLock::new(Map::new())).collect();
+        Vault {
+            shared: Arc::new(Shared {
+                shards,
+                readers: Readers::new(SLOTS),
+                clock: self.clock.unwrap_or_else(|| Box::<Monotonic>::default()),
+                observer: self.observer,
+                store: self.store,
+                strict: self.strict,
+            }),
+        }
+    }
+}
+
+/// Options for one entry. Made by [`Vault::entry`], finished with
+/// [`insert`](Self::insert), [`scoped`](Self::scoped) or
+/// [`derive`](Self::derive).
+#[must_use = "an entry is stored by `insert`, `scoped` or `derive`"]
+#[derive(Debug)]
+pub struct EntryBuilder<'a> {
+    vault: &'a Vault,
+    name: &'a str,
+    private: bool,
+    once: bool,
+    saved: bool,
+    replace: bool,
+    ttl: Option<Duration>,
+}
+
+impl EntryBuilder<'_> {
+    /// The entry can be used once: the first read, take or successful
+    /// match removes it.
+    ///
+    /// ```
+    /// use vault_lib::{Error, SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("reset.code").once().insert(SecretString::from("481516"))?;
+    /// assert!(vault.matches("reset.code", "481516")?);
+    /// assert_eq!(vault.matches("reset.code", "481516"), Err(Error::NotFound));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// The entry stops being usable after `ttl`, measured on the
+    /// vault's monotonic clock.
+    pub fn expires_in(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// The entry can never be fetched. It can be matched against with
+    /// [`Vault::matches`] and used as a source in
+    /// [`derive`](Self::derive), and nothing else.
+    ///
+    /// ```
+    /// use vault_lib::{Error, SecretString, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("master").private().insert(SecretString::from("root key"))?;
+    /// let fetched = vault.with("master", |s: &str| s.len());
+    /// assert_eq!(fetched, Err(Error::Private));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn private(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    /// Also write the secret to the vault's [`Store`], so
+    /// [`Vault::load`] can bring it back later. Text and bytes only.
+    ///
+    /// If the store fails, the entry is not added. With
+    /// [`replace`](Self::replace), a failed save leaves the old entry
+    /// as it was.
+    pub fn saved(mut self) -> Self {
+        self.saved = true;
+        self
+    }
+
+    /// Replace an entry of the same name instead of failing. Readers of
+    /// the old value finish with the old value.
+    pub fn replace(mut self) -> Self {
+        self.replace = true;
+        self
+    }
+
+    /// Store the secret.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AlreadyExists`] if the name is taken and
+    /// [`replace`](Self::replace) was not asked for. In a strict vault,
+    /// [`Error::LockRefused`] or [`Error::LockUnsupported`] if the
+    /// secret is not locked. For a [saved](Self::saved) entry,
+    /// [`Error::NoStore`], [`Error::NotBytes`] or [`Error::Store`].
+    pub fn insert<T>(self, secret: Secret<T>) -> Result<(), Error>
+    where
+        T: ?Sized + Wipe + Send + Sync + 'static,
+    {
+        self.put(secret).map(|_| ())
+    }
+
+    /// Store the secret and remove it when the returned [`Scope`] is
+    /// dropped.
+    ///
+    /// # Errors
+    ///
+    /// As for [`insert`](Self::insert).
+    pub fn scoped<T>(self, secret: Secret<T>) -> Result<Scope, Error>
+    where
+        T: ?Sized + Wipe + Send + Sync + 'static,
+    {
+        let shared = Arc::clone(&self.vault.shared);
+        let entry = self.put(secret)?;
+        Ok(Scope { shared, entry })
+    }
+
+    /// Derive `len` bytes of key from other entries and store them as
+    /// this entry.
+    ///
+    /// The sources must hold text or bytes and may be private, which is
+    /// the usual arrangement: a private master key that nothing can
+    /// fetch, and named keys derived from it. `label` says what the key
+    /// is for; a different label gives an unrelated key. With several
+    /// sources each one is prefixed with its length, so the same bytes
+    /// split differently give a different key.
+    ///
+    /// The derivation itself is done by `kdf`. Use HKDF or BLAKE3's
+    /// key derivation; see [`Kdf`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] if a source is missing (or `from` is empty),
+    /// [`Error::NotBytes`] if one is not text or bytes, [`Error::Kdf`]
+    /// if `kdf` refuses, and the errors of [`insert`](Self::insert).
+    ///
+    /// ```
+    /// use vault_lib::{Kdf, KdfError, SecretBytes, Vault};
+    ///
+    /// // Stands in for HKDF so the example needs no other crate.
+    /// struct NotARealKdf;
+    /// impl Kdf for NotARealKdf {
+    ///     fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError> {
+    ///         for (i, byte) in out.iter_mut().enumerate() {
+    ///             *byte = secret[i % secret.len()] ^ label[i % label.len()];
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("master").private().insert(SecretBytes::from(vec![9u8; 32]))?;
+    /// vault.derive("cookie.key", &["master"], b"cookie signing v1", 32, &NotARealKdf)?;
+    /// assert_eq!(vault.with("cookie.key", |k: &[u8]| k.len())?, 32);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn derive(
+        self,
+        from: &[&str],
+        label: &[u8],
+        len: usize,
+        kdf: &dyn Kdf,
+    ) -> Result<(), Error> {
+        let shared = &self.vault.shared;
+        let mut key = SecretBytes::zeroed(len);
+        let out = key.expose_secret_mut();
+        let mut sources = Vec::with_capacity(from.len());
+        match from {
+            [] => return Err(Error::NotFound),
+            // One source is read where it lies.
+            [name] => {
+                let (derived, entry) = shared.resolve(name, |entry, pin| {
+                    let view = entry.view.ok_or(Error::NotBytes)?;
+                    shared.peek(entry, pin, |stored| {
+                        kdf.derive(view(stored), label, &mut *out)
+                    })
+                })?;
+                derived.map_err(|_| Error::Kdf)?;
+                sources.push(entry);
+            }
+            // Several are joined first, each behind its length, so that
+            // no two sets of sources give the same input. The copies
+            // and the joined input are secrets themselves.
+            many => {
+                let mut parts = Vec::with_capacity(many.len());
+                let mut total = 0usize;
+                for name in many {
+                    let (part, entry) = shared.resolve(name, |entry, pin| {
+                        let view = entry.view.ok_or(Error::NotBytes)?;
+                        shared.peek(entry, pin, |stored| SecretBytes::from(view(stored)))
+                    })?;
+                    total = total
+                        .saturating_add(part.expose_secret().len())
+                        .saturating_add(8);
+                    parts.push(part);
+                    sources.push(entry);
+                }
+                let mut joined = SecretBytes::zeroed(total);
+                let mut rest = joined.expose_secret_mut();
+                for part in &parts {
+                    let part = part.expose_secret();
+                    let (length, after) = rest.split_at_mut(8);
+                    let (body, after) = after.split_at_mut(part.len());
+                    length.copy_from_slice(&(part.len() as u64).to_be_bytes());
+                    body.copy_from_slice(part);
+                    rest = after;
+                }
+                drop(parts);
+                kdf.derive(joined.expose_secret(), label, out)
+                    .map_err(|_| Error::Kdf)?;
+            }
+        }
+        // A one-time source is used up by the derivation.
+        for entry in &sources {
+            if entry.once {
+                if entry.used.swap(true, Ordering::SeqCst) {
+                    return Err(Error::NotFound);
+                }
+                let _ = shared.retire(entry);
+            }
+        }
+        self.put(key).map(|_| ())
+    }
+
+    fn put<T>(self, secret: Secret<T>) -> Result<Arc<Entry>, Error>
+    where
+        T: ?Sized + Wipe + Send + Sync + 'static,
+    {
+        let shared = &self.vault.shared;
+        let name = self.name;
+        let protection = secret.protection();
+        if !protection.locked {
+            if shared.strict {
+                shared.emit(EventKind::StrictRefused, name);
+                return Err(if Protection::supported().locked {
+                    Error::LockRefused
+                } else {
+                    Error::LockUnsupported
+                });
+            }
+            if Protection::supported().locked {
+                shared.emit(EventKind::LockFailed, name);
+            }
+        }
+        let view = view_of::<T>();
+        let taken = |held: &Arc<Entry>| held.gate.is_open() && !shared.is_expired(held);
+        if !self.replace && shared.lookup(name).is_some_and(|held| taken(&held)) {
+            return Err(Error::AlreadyExists);
+        }
+        let stored: Stored = Box::new(secret);
+        let saver = if self.saved {
+            let store = shared.store.as_ref().ok_or(Error::NoStore)?;
+            Some((store, view.ok_or(Error::NotBytes)?))
+        } else {
+            None
+        };
+        if let (Some((store, view)), true) = (&saver, self.replace) {
+            // Replacing cannot fail on the name, so the store goes first
+            // and a failed save leaves the old entry in place.
+            store.save(name, view(&stored)).map_err(|_| Error::Store)?;
+        }
+        let deadline = self.ttl.map(|ttl| shared.clock.now().saturating_add(ttl));
+        let entry = Arc::new(Entry {
+            name: Arc::from(name),
+            gate: Gate::new(stored),
+            kind: TypeId::of::<T>(),
+            view,
+            private: self.private,
+            once: self.once,
+            used: AtomicBool::new(false),
+            deadline,
+        });
+        let old = {
+            let mut map = shared
+                .shard(name)
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !self.replace && map.get(name).is_some_and(taken) {
+                return Err(Error::AlreadyExists);
+            }
+            map.insert(Arc::clone(&entry.name), Arc::clone(&entry))
+        };
+        if let Some(old) = old {
+            let _ = old.gate.close(&shared.readers);
+        }
+        if let (Some((store, view)), false) = (&saver, self.replace) {
+            // The name is ours now, so nothing else is written to the
+            // store under it by a call that then loses the name.
+            let saved = entry.gate.read(&shared.readers, hint(), |stored| {
+                store.save(name, view(stored))
+            });
+            if matches!(saved, Some(Err(_))) {
+                let _ = shared.retire(&entry);
+                return Err(Error::Store);
+            }
+        }
+        Ok(entry)
+    }
+}
+
+/// How a [`Guard`] keeps its secret alive.
+enum Hold {
+    /// Announced as a reader of an entry still in the vault.
+    Ticket(Option<Ticket>),
+    /// The secret itself, moved out of a one-time entry.
+    Owned(Stored),
+}
+
+/// Where a [`Guard`] has its entry from.
+enum Held<'a> {
+    /// Looked up by name. It goes back to the thread's memory of names
+    /// when the guard is dropped, which is the only time this is `None`.
+    Found(Option<Arc<Entry>>),
+    /// Lent by a [`Handle`].
+    Lent(&'a Arc<Entry>),
+}
+
+/// A secret borrowed from a [`Vault`]. Made by [`Vault::get`] and
+/// [`Handle::get`].
+///
+/// Read it with [`expose_secret`](ExposeSecret::expose_secret). While a
+/// guard lives its secret stays in memory, even if the entry is removed
+/// or its time runs out, so hold one for as short a time as the work
+/// allows. A guard borrows the vault or the handle it came from.
+pub struct Guard<'a, T: ?Sized + Wipe + 'static> {
+    shared: &'a Shared,
+    entry: Held<'a>,
+    hold: Hold,
+    kind: PhantomData<fn() -> Box<T>>,
+}
+
+impl<T: ?Sized + Wipe + 'static> ExposeSecret<T> for Guard<'_, T> {
+    fn expose_secret(&self) -> &T {
+        let entry: &Entry = match &self.entry {
+            Held::Found(Some(entry)) => entry,
+            Held::Lent(entry) => entry,
+            Held::Found(None) => broken_guard(),
+        };
+        let stored = match &self.hold {
+            Hold::Owned(stored) => stored,
+            // SAFETY: the guard holds the ticket until it is dropped,
+            // and the reference does not outlive the guard.
+            Hold::Ticket(_) => unsafe { entry.gate.value() },
+        };
+        match stored.downcast_ref::<Secret<T>>() {
+            Some(secret) => secret.expose_secret(),
+            None => broken_guard(),
+        }
+    }
+}
+
+impl<T: ?Sized + Wipe + 'static> Drop for Guard<'_, T> {
+    fn drop(&mut self) {
+        let ticket = match &mut self.hold {
+            Hold::Ticket(ticket) => ticket.take(),
+            Hold::Owned(_) => None,
+        };
+        match &mut self.entry {
+            Held::Found(found) => {
+                if let Some(entry) = found.take() {
+                    if let Some(ticket) = ticket {
+                        entry.gate.leave(&self.shared.readers, ticket);
+                    }
+                    self.shared.remember(entry);
+                }
+            }
+            Held::Lent(entry) => {
+                if let Some(ticket) = ticket {
+                    entry.gate.leave(&self.shared.readers, ticket);
+                }
+            }
+        }
+    }
+}
+
+/// Always prints `[REDACTED]`.
+impl<T: ?Sized + Wipe + 'static> fmt::Debug for Guard<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// The type was checked when the guard was made, an entry's type never
+/// changes, and a guard keeps its entry until it is dropped.
+#[cold]
+#[inline(never)]
+fn broken_guard() -> ! {
+    #[allow(clippy::panic)]
+    {
+        panic!("vault-lib: a vault guard lost its secret")
+    }
+}
+
+/// A resolved name: reads one vault entry without looking it up again.
+/// Made by [`Vault::handle`].
+///
+/// Reading through a handle touches no lock and no memory another
+/// thread writes to, so many threads can read the same secret without
+/// slowing each other down. Keep the handle and call
+/// [`with`](Self::with) each time.
+///
+/// A handle follows one entry. Once that entry is removed, replaced or
+/// out of time, the handle returns an error; get a new one for the new
+/// entry.
+pub struct Handle<T: ?Sized + Wipe + 'static> {
+    shared: Arc<Shared>,
+    entry: Arc<Entry>,
+    kind: PhantomData<fn() -> Box<T>>,
+}
+
+impl<T: ?Sized + Wipe + 'static> Handle<T> {
+    /// Use the secret in place.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] once the entry has been removed or replaced,
+    /// [`Error::Expired`] once its time is up.
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Error> {
+        self.shared.check_deadline(&self.entry)?;
+        self.shared.read(&self.entry, &mut None, &mut Some(f))
+    }
+
+    /// Borrow the secret for as long as the returned [`Guard`] lives.
+    ///
+    /// # Errors
+    ///
+    /// As for [`with`](Self::with).
+    pub fn get(&self) -> Result<Guard<'_, T>, Error> {
+        let shared = &*self.shared;
+        shared.check_deadline(&self.entry)?;
+        let hold = shared.hold::<T>(&self.entry, &mut None)?;
+        Ok(Guard {
+            shared,
+            entry: Held::Lent(&self.entry),
+            hold,
+            kind: PhantomData,
+        })
+    }
+
+    /// Whether the entry can still be read.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.entry.gate.is_open() && !self.shared.is_expired(&self.entry)
+    }
+}
+
+impl<T: ?Sized + Wipe + 'static> Clone for Handle<T> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            entry: Arc::clone(&self.entry),
+            kind: PhantomData,
+        }
+    }
+}
+
+impl<T: ?Sized + Wipe + 'static> fmt::Debug for Handle<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("name", &&*self.entry.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Removes its entry from the vault when dropped. Made by
+/// [`Vault::scoped`].
+#[must_use = "the entry is removed as soon as the scope is dropped"]
+pub struct Scope {
+    shared: Arc<Shared>,
+    entry: Arc<Entry>,
+}
+
+impl Scope {
+    /// The entry's name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.entry.name
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = self.shared.retire(&self.entry);
+    }
+}
+
+impl fmt::Debug for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scope").field("name", &self.name()).finish()
+    }
+}

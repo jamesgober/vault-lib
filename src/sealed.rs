@@ -1,0 +1,176 @@
+//! A secret that cannot be read between reads.
+
+use core::fmt;
+
+use crate::mem::seal::SealBox;
+use crate::mem::How;
+use crate::secret::IntoSecret;
+use crate::wipe::Wipe;
+use crate::{Error, Protection};
+
+/// A sealed string. See [`Sealed`].
+pub type SealedString = Sealed<str>;
+
+/// Sealed bytes. See [`Sealed`].
+pub type SealedBytes = Sealed<[u8]>;
+
+/// A secret whose memory is unreadable except while it is being read.
+///
+/// A [`Secret`](crate::Secret) can be read by anything in the process
+/// that has its address: a stray pointer, a buffer over-read, a bug in
+/// another library. A `Sealed` secret lives alone in pages of its own,
+/// and between reads those pages have no access at all, so touching
+/// them stops the process instead of leaking the value. [`with`] opens
+/// the pages for reading, runs your closure, and closes them again.
+///
+/// This costs two system calls per read and at least one page of memory
+/// per secret. Use it for the few secrets that are read rarely and
+/// matter most: a signing key, a master key.
+///
+/// ```
+/// use vault_lib::{Error, Sealed};
+///
+/// match Sealed::new([0x42u8; 32]) {
+///     Ok(key) => {
+///         let first = key.with(|key| key[0])?;
+///         assert_eq!(first, 0x42);
+///         assert!(key.is_sealed());
+///     }
+///     // A platform that cannot take access away says so.
+///     Err(Error::SealUnsupported) => {}
+///     Err(other) => return Err(other),
+/// }
+/// # Ok::<(), Error>(())
+/// ```
+///
+/// # What it covers
+///
+/// Sealing works on Linux, Android, Apple systems and Windows. Elsewhere
+/// [`new`] returns [`Error::SealUnsupported`]; it never stores a value
+/// it cannot seal. Everything a `Secret` gets applies as well: redacted
+/// `Debug`, wiped on drop, left out of crash dumps, guard pages.
+///
+/// What is sealed is the value's own bytes. A value that owns other
+/// memory, such as a struct with a `Vec` in it, keeps that memory
+/// outside the sealed pages; store keys as arrays, text or bytes.
+///
+/// On Windows, taking access away from a page also unlocks it from RAM,
+/// so a sealed secret there can be written to the page file while it is
+/// sealed. [`protection`] reports `locked: false` for it.
+///
+/// The value is readable for as long as a read lasts, by every thread
+/// in the process, and if several threads read at once the pages close
+/// when the last one finishes. Sealing does not hide a secret from a
+/// debugger or from the kernel.
+///
+/// [`with`]: Self::with
+/// [`new`]: Self::new
+/// [`protection`]: Self::protection
+pub struct Sealed<T: ?Sized + Wipe> {
+    inner: SealBox<T>,
+}
+
+impl<T: ?Sized + Wipe> Sealed<T> {
+    /// Store a value and seal it.
+    ///
+    /// Accepts what [`Secret::from`](crate::Secret) accepts: a value, a
+    /// `Box`, a `String` or `&str` for [`SealedString`], a `Vec` or
+    /// slice for [`SealedBytes`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SealUnsupported`] if this platform or build cannot take
+    /// access away from memory, and [`Error::SealFailed`] if it can but
+    /// the operating system refused this time. Either way the value is
+    /// wiped and dropped.
+    ///
+    /// ```
+    /// use vault_lib::{SealedBytes, SealedString};
+    ///
+    /// if let Ok(password) = SealedString::new("hunter2") {
+    ///     assert_eq!(password.with(|p| p.len()), Ok(7));
+    /// }
+    /// if let Ok(key) = SealedBytes::new(vec![7u8; 32]) {
+    ///     assert_eq!(key.with(|k| k.len()), Ok(32));
+    /// }
+    /// ```
+    pub fn new<V: IntoSecret<T>>(value: V) -> Result<Self, Error> {
+        let stored = value.stash(How::ALONE)?;
+        match SealBox::new(stored) {
+            Some(inner) => Ok(Self { inner }),
+            None if Protection::supported().guard_pages => Err(Error::SealFailed),
+            None => Err(Error::SealUnsupported),
+        }
+    }
+
+    /// Open the secret for reading, run `f` on it, and seal it again.
+    ///
+    /// The secret is sealed again even if `f` panics. A read inside a
+    /// read is fine, and so are reads from several threads at once: the
+    /// pages close when the last one ends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SealFailed`] if the operating system would not open the
+    /// pages.
+    ///
+    /// ```
+    /// use vault_lib::Sealed;
+    ///
+    /// if let Ok(key) = Sealed::new([1u8, 2, 3, 4]) {
+    ///     let sum: u32 = key.with(|key| key.iter().map(|&b| u32::from(b)).sum())?;
+    ///     assert_eq!(sum, 10);
+    /// }
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, Error> {
+        self.inner.with(f).ok_or(Error::SealFailed)
+    }
+
+    /// Open the secret for writing, run `f` on it, and seal it again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SealFailed`] if the operating system would not open the
+    /// pages.
+    ///
+    /// ```
+    /// use vault_lib::Sealed;
+    ///
+    /// if let Ok(mut key) = Sealed::new([0u8; 32]) {
+    ///     key.with_mut(|key| key.fill(0x11))?; // fill from your random source
+    ///     assert_eq!(key.with(|key| key[31]), Ok(0x11));
+    /// }
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> Result<R, Error> {
+        self.inner.with_mut(f).ok_or(Error::SealFailed)
+    }
+
+    /// Whether the secret is sealed right now.
+    ///
+    /// It is, except while a read is going on, and in the case that the
+    /// operating system refused to close the pages after one. That
+    /// should not happen; this is how to find out if it did.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.inner.is_sealed()
+    }
+
+    /// What the operating system did for this secret, apart from
+    /// sealing it.
+    ///
+    /// On Windows `locked` is `false`: a page with no access cannot stay
+    /// locked in RAM there.
+    #[must_use]
+    pub fn protection(&self) -> Protection {
+        self.inner.protection()
+    }
+}
+
+/// Always prints `[REDACTED]`.
+impl<T: ?Sized + Wipe> fmt::Debug for Sealed<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}

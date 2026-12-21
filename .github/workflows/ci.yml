@@ -1,0 +1,248 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  stable:
+    name: Stable (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo test
+      - run: cargo test --all-features
+      - run: cargo test --no-default-features
+      - run: cargo test --no-default-features --features serde,zeroize
+      - run: cargo run --example basic
+      - run: cargo run --example vault
+      - run: cargo run --example sealed
+      - run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - run: cargo doc --no-deps --no-default-features
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  # The minimum supported version, with the dependency versions pinned in
+  # ci/msrv.lock: newer releases of some dev-dependencies need a newer compiler.
+  # The `crypt-io` feature is left out here: that crate needs 1.85, and has
+  # a job of its own below.
+  msrv:
+    name: MSRV 1.75 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75"
+          components: clippy, rustfmt
+      - name: Use the pinned dependencies
+        shell: bash
+        run: cp ci/msrv.lock Cargo.lock
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --features serde,zeroize -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked
+      - run: cargo test --locked --features serde,zeroize
+      - run: cargo test --locked --no-default-features
+      - run: cargo doc --locked --no-deps --features serde,zeroize
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+
+  # Every feature at once, on the oldest compiler the `crypt-io` feature
+  # supports.
+  msrv-crypt-io:
+    name: MSRV 1.85 (crypt-io feature)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85"
+          components: clippy
+      - name: Use the pinned dependencies
+        run: cp ci/msrv.lock Cargo.lock
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-features
+
+  # 32-bit builds run the tests too: the pool does pointer arithmetic and the
+  # Unix backend declares `mmap` with the platform's own `off_t`.
+  x86:
+    name: 32-bit (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: i686-unknown-linux-gnu
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install the 32-bit C toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - run: cargo test --all-features --target ${{ matrix.target }}
+
+  musl:
+    name: musl
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+      - run: cargo test --all-features --target x86_64-unknown-linux-musl
+
+  # Targets that are built and linted but not run. Each one exercises a
+  # different backend or the fallback for platforms without one.
+  cross:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-ios
+          - x86_64-apple-darwin
+          - aarch64-linux-android
+          - armv7-linux-androideabi
+          - i686-linux-android
+          - armv7-unknown-linux-gnueabihf
+          - riscv64gc-unknown-linux-gnu
+          - aarch64-pc-windows-msvc
+          - x86_64-unknown-freebsd
+          - wasm32-unknown-unknown
+          - wasm32-wasip1
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo clippy --lib --tests --target ${{ matrix.target }} -- -D warnings
+      - run: cargo clippy --lib --tests --all-features --target ${{ matrix.target }} -- -D warnings
+      - run: cargo clippy --lib --tests --no-default-features --target ${{ matrix.target }} -- -D warnings
+
+  no-std:
+    name: no_std (thumbv7em-none-eabihf)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - run: cargo build --lib --no-default-features --target thumbv7em-none-eabihf
+      - run: >-
+          cargo build --lib --no-default-features --features serde,zeroize
+          --target thumbv7em-none-eabihf
+
+  # Miri cannot make the operating-system calls, so it runs the pool on a
+  # stand-in built on the global allocator. Everything above the system calls
+  # is the real code.
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      MIRIFLAGS: -Zmiri-disable-isolation
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: cargo miri test --all-features --lib --tests
+      - run: cargo miri test --all-features --lib --tests --target i686-unknown-linux-gnu
+      - run: cargo miri test --no-default-features --lib
+
+  # Every interleaving of the vault's lock-free read path that loom can
+  # reach, on the same source file the crate ships.
+  loom:
+    name: Loom
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: loom
+      - run: cargo test --manifest-path loom/Cargo.toml --release
+
+  security:
+    name: Audit and deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - run: cargo generate-lockfile
+      - run: cargo audit
+      - run: cargo deny check
