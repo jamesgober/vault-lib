@@ -28,6 +28,10 @@ harness = false
 name = "entries"
 harness = false
 
+[[bench]]
+name = "buffer"
+harness = false
+
 [profile.release]
 opt-level = 3
 lto = "fat"

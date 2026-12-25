@@ -36,11 +36,18 @@
   - [`Sealed::new`](#sealednew)
   - [`with` and `with_mut`](#with-and-with_mut)
   - [`is_sealed` and `protection`](#is_sealed-and-protection)
+  - [`try_from` and `into_secret`](#try_from-and-into_secret)
 - [`Encrypted<C>`](#encryptedc)
   - [`Cipher` and `CipherError`](#cipher-and-ciphererror)
   - [`Encrypted::new`](#encryptednew)
   - [`with` and `with_str`](#with-and-with_str)
   - [`len` and `is_empty`](#len-and-is_empty)
+- [`SecretBuffer`](#secretbuffer)
+  - [Making a buffer](#making-a-buffer)
+  - [Adding to a buffer](#adding-to-a-buffer)
+  - [Removing from a buffer](#removing-from-a-buffer)
+  - [Reading a buffer](#reading-a-buffer)
+  - [Finishing a buffer](#finishing-a-buffer)
 - [`Vault`](#vault)
   - [Making a vault](#making-a-vault)
   - [Adding entries](#adding-entries)
@@ -98,6 +105,7 @@ minimum to 1.88 in 0.11.1, so on 1.85 to 1.87 pin it: `cargo update -p sha2 --pr
 | Raw bytes of a length known at run time | `SecretBytes` |
 | A fixed-size key | `Secret<[u8; N]>` |
 | Several values of one type | `SecretSlice<T>` |
+| A secret that arrives a piece at a time | [`SecretBuffer`](#secretbuffer), then `into_string` or `into_bytes` |
 | A struct of your own | `Secret<YourType>` with a `Wipe` implementation |
 | A key that is read rarely and must not be readable in between | [`Sealed<[u8; N]>`](#sealedt) |
 | Bytes that should be ciphertext except while in use | [`Encrypted<C>`](#encryptedc) |
@@ -439,6 +447,36 @@ is `false`: taking access away from a page there also unlocks it from RAM, so a 
 reach the page file while it is sealed. [PLATFORM-NOTES.md](./PLATFORM-NOTES.md#sealed-secrets)
 has the detail for each system.
 
+### `try_from` and `into_secret`
+
+```rust
+impl<T: Wipe> TryFrom<Secret<T>> for Sealed<T> { type Error = Error; /* ... */ }
+impl<T: Wipe> TryFrom<Secret<[T]>> for Sealed<[T]> { type Error = Error; /* ... */ }
+impl TryFrom<Secret<str>> for Sealed<str> { type Error = Error; /* ... */ }
+
+pub fn into_secret(self) -> Result<Secret<T>, Error>
+```
+
+`Sealed::try_from(secret)` seals a secret that is already stored. Its value moves to pages of its
+own and the memory it leaves is zeroed, so the secret is not copied to the stack on the way. The
+errors are those of `Sealed::new`.
+
+`into_secret` goes the other way: it opens the pages for good and returns an ordinary `Secret`
+over the same memory. Nothing is copied. Where sealing a page undoes its lock, as on Windows, the
+lock is taken again. It returns `Error::SealFailed`, and wipes the secret, if the system would not
+open the pages.
+
+```rust
+use vault_lib::{ExposeSecret, Sealed, Secret};
+
+let key = Secret::from([0x2Au8; 32]);
+let sealed = Sealed::try_from(key)?;
+assert_eq!(sealed.with(|key| key[0])?, 0x2A);
+
+let key = sealed.into_secret()?;
+assert_eq!(key.expose_secret()[0], 0x2A);
+```
+
 ## `Encrypted<C>`
 
 ```rust
@@ -564,6 +602,190 @@ pub fn is_empty(&self) -> bool
 
 The length of the secret, without decrypting it.
 
+## `SecretBuffer`
+
+```rust
+pub struct SecretBuffer { /* private */ }
+```
+
+Secret bytes that can grow, for a secret whose length is not known when it starts to arrive: a
+password typed one key at a time, a key file read from disk, a token put together from parts.
+
+A `Vec<u8>` or a `String` that outgrows its buffer copies the bytes to a bigger one and frees the
+old one as it is, with the secret still in it. A `SecretBuffer` grows by moving to a bigger block
+of protected memory and zeroing the block it left, so the secret is only ever in one place.
+Bytes that are removed are zeroed too, and the room past the end is always zero.
+
+It is a place to put a secret together. When the secret is complete, turn it into a
+`SecretBytes` or a `SecretString`, or hand it to a vault.
+
+```rust
+use vault_lib::{ExposeSecret, SecretBuffer};
+
+let mut password = SecretBuffer::new();
+for key in ['h', 'u', 'n', 't', 'e', 'r', '2'] {
+    password.push_char(key);
+}
+password.pop_char(); // a backspace
+password.push_char('3');
+
+let password = password.into_string()?;
+assert_eq!(password.expose_secret(), "hunter3");
+```
+
+Like a `Secret`, a buffer prints as `[REDACTED]`, has no `==`, `Display`, `Clone` or `Deref`, and
+is wiped when it is dropped. It works without `std`.
+
+### Making a buffer
+
+```rust
+impl SecretBuffer {
+    pub fn new() -> SecretBuffer;
+    pub fn with_capacity(capacity: usize) -> SecretBuffer;
+}
+```
+
+`new` takes no memory until something is added. `with_capacity` makes room for that many bytes
+at once, so the buffer does not move while they are added; use it when you know roughly how long
+the secret will be. `SecretBuffer` is `Default`.
+
+### Adding to a buffer
+
+```rust
+impl SecretBuffer {
+    pub fn push(&mut self, byte: u8);
+    pub fn extend_from_slice(&mut self, bytes: &[u8]);
+    pub fn push_str(&mut self, text: &str);
+    pub fn push_char(&mut self, character: char);
+    pub fn extend_with(&mut self, room: usize, fill: impl FnOnce(&mut [u8]) -> usize) -> usize;
+    pub fn read_from(&mut self, reader: impl std::io::Read) -> std::io::Result<usize>; // std
+    pub fn reserve(&mut self, additional: usize);
+}
+
+impl core::fmt::Write for SecretBuffer { /* ... */ }
+```
+
+| Call | Adds |
+|---|---|
+| `push` | One byte. |
+| `extend_from_slice` | A run of bytes. |
+| `push_str` | Text, as its UTF-8 bytes. |
+| `push_char` | One character, encoded straight into the buffer. |
+| `extend_with(room, fill)` | Whatever `fill` writes into the `room` zero bytes it is given. `fill` returns how many it wrote; the rest are zeroed again. |
+| `read_from(reader)` | Everything the reader has left. Returns how many bytes that was. |
+| `write!(buffer, ...)` | Formatted text, without it being built in an ordinary `String` first. |
+
+`extend_with` is the one to use with a source that writes into a slice: a socket, a file, a
+random number generator. The bytes go straight into protected memory and never sit in a buffer
+of your own.
+
+```rust
+use vault_lib::SecretBuffer;
+
+let mut key = SecretBuffer::with_capacity(32);
+key.extend_with(32, |room| {
+    room.fill(0x11); // fill from your random source
+    room.len()
+});
+assert_eq!(key.len(), 32);
+```
+
+`read_from` does the same for anything that implements `std::io::Read`, to the end of the
+reader. An interrupted read is tried again; any other error is returned, and what was read
+before it stays in the buffer. A reader with a buffer of its own, a `BufReader` say, keeps a copy
+of what passes through it, so read a secret from the file or the socket itself.
+
+```rust
+use std::fs::File;
+use vault_lib::SecretBuffer;
+
+let mut key = SecretBuffer::new();
+key.read_from(File::open("signing.key")?)?;
+let key = key.into_bytes();
+```
+
+The buffer doubles its room when it runs out, so adding a byte at a time moves the secret a
+handful of times, not once per byte. `reserve` makes room ahead of time. A buffer cannot be
+longer than `isize::MAX` bytes; asking for more panics, as it does for a `Vec`.
+
+A buffer has `core::fmt::Write` and not `std::io::Write`: with both in scope `write!` could not
+tell which one was meant. `extend_from_slice` is the call for bytes.
+
+A buffer can only look after its own memory. A `&str` passed to `push_str` is still where it
+was, and the arguments of a `write!` are too.
+
+### Removing from a buffer
+
+```rust
+impl SecretBuffer {
+    pub fn pop(&mut self) -> Option<u8>;
+    pub fn pop_char(&mut self) -> bool;
+    pub fn truncate(&mut self, len: usize);
+    pub fn clear(&mut self);
+}
+```
+
+Every byte that is removed is zeroed where it was. `pop` returns the last byte. `pop_char`
+removes the last character of a buffer that holds text, which is what a backspace does to a
+password being typed; it returns `false` and removes nothing if the buffer is empty or does not
+end in a whole UTF-8 character. `truncate` keeps the first `len` bytes. `clear` removes
+everything and keeps the room.
+
+### Reading a buffer
+
+```rust
+impl SecretBuffer {
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+    pub fn capacity(&self) -> usize;
+    pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R;
+    pub fn matches(&self, candidate: impl AsRef<[u8]>) -> bool;
+    pub fn protection(&self) -> Protection;
+}
+
+impl ExposeSecret<[u8]> for SecretBuffer { /* ... */ }
+impl ExposeSecretMut<[u8]> for SecretBuffer { /* ... */ }
+```
+
+`expose_secret()` and `with` give the bytes added so far, without the spare room.
+`matches` compares them with a candidate in time that does not depend on where they differ.
+`protection` reports what the system did for the block the buffer is in now; it can change when
+the buffer moves, so read it when the secret is complete if you depend on it.
+
+### Finishing a buffer
+
+```rust
+impl SecretBuffer {
+    pub fn into_bytes(self) -> SecretBytes;
+    pub fn into_string(self) -> Result<SecretString, Error>;
+}
+
+impl From<SecretBuffer> for SecretBytes { /* ... */ }
+```
+
+`into_bytes` gives a `SecretBytes` exactly as long as what was added. A buffer that is full is
+handed over as it is; one with room to spare moves to a block of the right size, and the block
+it leaves is zeroed. `into_string` does the same and checks the bytes are UTF-8.
+
+A buffer goes into a vault as it is, and is read back as `[u8]`:
+
+```rust
+use vault_lib::{SecretBuffer, Vault};
+
+let mut token = SecretBuffer::new();
+token.push_str("abc123");
+
+let vault = Vault::new();
+vault.insert("api.token", token)?;
+assert!(vault.matches("api.token", "abc123")?);
+```
+
+It is accepted wherever a `SecretBytes` is made from something: `Encrypted::new(buffer, cipher)`
+takes one too.
+
+Errors: `InvalidUtf8` from `into_string` if the bytes are not text. The secret is wiped and
+dropped in that case.
+
 ## `Vault`
 
 ```rust
@@ -666,6 +888,7 @@ Text and bytes go in as they are, and anything else goes in as a `Secret`:
 |---|---|
 | `&str`, `String`, `Box<str>` | `str` |
 | `Vec<u8>`, `Box<[u8]>`, `&[u8]`, `[u8; N]`, `&[u8; N]` | `[u8]` |
+| `SecretBuffer` | `[u8]` |
 | `Secret<T>`, for any `T` that is `Send + Sync + 'static` | `T` |
 
 A `String`, `Vec` or box you pass has its buffer wiped once the value is in the vault. A value

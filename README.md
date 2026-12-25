@@ -70,7 +70,7 @@ println!("{:?}", key.protection());
 | `Debug` prints `[REDACTED]`; no `Display`, `==` or `Hash` | yes | yes |
 | No `Serialize` unless the type opts in | yes | yes |
 | Wiped on drop, storage zeroed with volatile writes | yes | yes |
-| Stored once, never moved or reallocated | yes | yes |
+| Stored once and never moved; a buffer that grows zeroes the block it leaves | yes | yes |
 | Source `String` or `Vec` wiped when moved in | yes | yes |
 | Comparison without a data-dependent exit | yes | yes |
 | Locked in RAM, not written to swap | no | where the system allows |
@@ -138,6 +138,35 @@ length of a read. The crate has no cipher of its own: you give it one through th
 and the [API reference](./docs/API.md#cipher-and-ciphererror) shows ChaCha20-Poly1305 in twenty
 lines. Its key lives in the same process, so this guards against a read of part of your memory,
 not all of it.
+
+## A secret that grows
+
+A password typed one key at a time, or a key read from a file, has no length until all of it has
+arrived. A `Vec` or a `String` that outgrows its buffer copies the bytes to a bigger one and frees
+the old one with the secret still in it. A `SecretBuffer` moves to a bigger block of protected
+memory and zeroes the block it left:
+
+```rust
+use vault_lib::{Error, ExposeSecret, SecretBuffer};
+
+fn main() -> Result<(), Error> {
+    let mut password = SecretBuffer::new();
+    for key in "hunter22".chars() {
+        password.push_char(key);
+    }
+    // A backspace. The byte it removes is zeroed where it was.
+    password.pop_char();
+
+    let password = password.into_string()?;
+    assert_eq!(password.expose_secret(), "hunter2");
+    Ok(())
+}
+```
+
+It also takes bytes straight from a reader with `read_from`, from anything that fills a slice
+with `extend_with`, and from `write!`. When the secret is complete it becomes a `SecretString` or
+a `SecretBytes`, or goes into a vault as it is. The
+[API reference](./docs/API.md#secretbuffer) has the rest.
 
 ## The vault
 
@@ -257,6 +286,9 @@ I would rather you know what this does not do.
 - **The crate cannot clean up before the value arrived.** A password that came off a socket was in
   the network buffers first. A key built on the stack and passed to `Secret::from` leaves that
   stack slot behind. Build keys in place with `Secret::init_with_mut` or `SecretBytes::zeroed`.
+- **A growing buffer looks after its own memory, not yours.** The `&str` you pass to `push_str`
+  is still where it was, and so are the arguments of a `write!`. A reader with a buffer of its
+  own, a `BufReader` say, keeps a copy of what passes through it.
 - **Locking keeps a secret out of swap, not out of a hibernation image.**
 - **Dump exclusion covers the dumps the operating system writes.** A dump taken by a debugger or
   another tool does not consult it. Apple systems have no such call at all.
@@ -345,6 +377,8 @@ wrap it: `Secret::from(Zeroized(their_key))`.
   cannot remove. A `String` or `Vec` you hand over has its buffer wiped too.
 - **No stray copies** - the value is stored once and never moves. Moving a `Secret` moves a
   pointer.
+- **A secret that grows** - `SecretBuffer` takes a secret a piece at a time: typed, read from a
+  file, or put together from parts. When it moves to a bigger block it zeroes the one it left.
 - **Protected storage** - locked in RAM, left out of crash dumps, hidden from forked children,
   between guard pages. Thousands of small secrets share a few locked pages.
 - **Honest reporting** - `protection()` says what the system did, `Protection::supported()` what
@@ -393,17 +427,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-vault-lib = "0.3"
+vault-lib = "0.4"
 
 # With optional features:
-vault-lib = { version = "0.3", features = [
+vault-lib = { version = "0.4", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-vault-lib = { version = "0.3", default-features = false }
+vault-lib = { version = "0.4", default-features = false }
 ```
 
 ## Quick Start
@@ -450,10 +484,10 @@ fn main() {
 
 ## Status
 
-The single secret, the sealed and encrypted secrets and the vault are all here and tested. 0.2
-made the vault shorter to use, and 0.3 lets a vault entry be kept sealed or encrypted. Before 1.0
-I still want a secret buffer that can grow and fork exclusion for types of your own, and then
-time in real use. 0.x releases may change the API; every change is listed in the
+The single secret, the sealed and encrypted secrets, the growing buffer and the vault are all
+here and tested. 0.2 made the vault shorter to use, 0.3 lets a vault entry be kept sealed or
+encrypted, and 0.4 adds `SecretBuffer`. Before 1.0 I still want fork exclusion for types of your
+own, and then time in real use. 0.x releases may change the API; every change is listed in the
 [changelog](./CHANGELOG.md) with how to move over.
 
 ## Performance
@@ -463,6 +497,10 @@ reading a 32-byte key costs the same as reading it through a `Box`: about 1.5 ns
 Making and dropping one takes 28 ns, against 37 ns for a `Box` and 42 ns for `secrecy`. A secret
 larger than a quarter of a chunk (4 KiB on most systems) gets a mapping of its own, which costs
 system calls.
+
+A `SecretBuffer` filled with 32 bytes and finished costs 34 ns. Growing one to 4 KiB a byte at
+a time takes 11 µs where a `Vec` takes 3.3 µs: the difference is the zeroing of each block it
+leaves.
 
 The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 2.6 µs
 and of an `Encrypted` one about 1.1 µs for 32 bytes with ChaCha20-Poly1305.

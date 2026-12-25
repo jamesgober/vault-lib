@@ -24,6 +24,7 @@ pub use self::seams::{Clock, Event, EventKind, Kdf, KdfError, Observer, Store, S
 use self::gate::{Gate, Readers, Ticket};
 use self::keep::{bytes_of, Bytes, Coded, Keep, SharedCipher, Stored};
 use self::seams::Monotonic;
+use crate::buffer::SecretBuffer;
 use crate::ct::constant_time_eq;
 use crate::encrypted::Cipher;
 use crate::sealed::Sealed;
@@ -1825,6 +1826,7 @@ mod private {
 /// |---|---|
 /// | `&str`, `String`, `Box<str>` | `str` |
 /// | `Vec<u8>`, `Box<[u8]>`, `&[u8]`, `[u8; N]`, `&[u8; N]` | `[u8]` |
+/// | [`SecretBuffer`] | `[u8]` |
 /// | [`Secret<T>`] | `T` |
 ///
 /// Text and bytes are the common case and need no wrapper. A `String`,
@@ -1897,6 +1899,19 @@ impl IntoEntry for Secret<str> {
 
     fn into_sealed(self) -> Result<Sealed<str>, Error> {
         Sealed::from_secret_str(self)
+    }
+}
+
+impl private::Entrant for SecretBuffer {}
+impl IntoEntry for SecretBuffer {
+    type Value = [u8];
+
+    fn into_secret(self) -> SecretBytes {
+        self.into_bytes()
+    }
+
+    fn into_sealed(self) -> Result<Sealed<[u8]>, Error> {
+        Sealed::from_secret_slice(self.into_bytes())
     }
 }
 

@@ -8,7 +8,8 @@ next to the maps one would write without it, and how it was measured.
 Measured on 2026-12-25 on an x86-64 desktop running Windows 11, with Rust 1.100.0 and the release
 profile in `perf/Cargo.toml` (`opt-level = 3`, fat LTO, one codegen unit). The single secret and
 the sealed and encrypted secrets were measured on version 0.2.0 and their code has not changed
-since; the vault was measured again on version 0.3.0. Each figure is criterion's median. Other
+since; the vault was measured again on version 0.3.0 and the growing buffer on version 0.4.0.
+Each figure is criterion's median. Other
 machines and systems will give other numbers; the comparison between rows is the useful part.
 
 The machine was busy with other work during this run, with most of its processors in use, so
@@ -185,6 +186,29 @@ see. These are the costs of `Sealed` and `Encrypted` on their own, listed furthe
 entries cost what they did before the vault could keep entries any other way: the read cases
 were run against the 0.2.0 build, turn and turn about, and came out the same.
 
+### A secret that grows
+
+A `SecretBuffer` next to a `Vec<u8>`, which grows the same way and leaves its old blocks as they
+were.
+
+| Case | `Vec<u8>` | `SecretBuffer` |
+|---|---|---|
+| Grow to 4096 bytes, one byte at a time | 3.31 µs | 11.1 µs |
+| Grow to 4096 bytes, 32 bytes at a time | 705 ns | 2.64 µs |
+| The same with `with_capacity(4096)` first | | 1.24 µs |
+
+| A 32-byte secret | |
+|---|---|
+| `SecretBytes::from(slice)` | 22.4 ns |
+| `SecretBuffer::new`, add 32 bytes, `into_bytes` | 33.6 ns |
+| `SecretBuffer::new`, add 32 characters one at a time, `into_bytes` | 149 ns |
+
+On the way to 4096 bytes the buffer takes eight blocks, each twice the last, and every block it
+leaves is zeroed with volatile writes before it is given back. That zeroing and the protected
+blocks are the difference from a `Vec`. A byte added to a buffer that has room costs under 3 ns.
+A block larger than 4 KiB is a mapping of its own, which costs system calls, so make room first
+with `with_capacity` for a secret that large.
+
 ## Costs that are not time
 
 - **Address space and locked memory.** The first secret maps a chunk of 16 KiB plus two guard
@@ -200,6 +224,9 @@ were run against the 0.2.0 build, turn and turn about, and came out the same.
 - **An encrypted secret.** The ciphertext with its nonce and tag in ordinary memory, and a block
   of protected memory the size of the secret to decrypt into. An encrypted vault entry is the
   same, and a guard on one holds a decrypted copy for as long as it lives.
+- **A growing buffer.** Its room doubles when it runs out, so a buffer can hold up to twice what
+  is in it, and for the length of a move the old block and the new one both exist. All of it is
+  locked memory. `into_bytes` and `into_string` give back the spare.
 - **A vault.** An empty vault is sixteen empty maps and a 4 KiB table of reader slots. An entry is
   its secret plus about a hundred bytes and its name.
 - **What threads remember.** Each thread that reads by name keeps a reference to the last entries
@@ -218,9 +245,10 @@ cargo bench --manifest-path perf/Cargo.toml --bench perf    # the single secret
 cargo bench --manifest-path perf/Cargo.toml --bench vault   # the vault
 cargo bench --manifest-path perf/Cargo.toml --bench guarded # sealed and encrypted secrets
 cargo bench --manifest-path perf/Cargo.toml --bench entries # sealed and encrypted vault entries
+cargo bench --manifest-path perf/Cargo.toml --bench buffer  # the growing buffer
 ```
 
-Each of the four binaries is run on its own, with nothing else being built. The cases run one
+Each of the five binaries is run on its own, with nothing else being built. The cases run one
 after another and none holds more than a few hundred kilobytes; the largest binary peaked at
 11 MiB. Values and
 results pass through `black_box` so the compiler cannot fold the work away. The 8-thread cases

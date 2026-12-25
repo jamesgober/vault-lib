@@ -107,9 +107,28 @@ impl<T: ?Sized + Wipe> Sealed<T> {
         }
     }
 
-    /// Open the secret for good: an ordinary [`Secret`] over the same
-    /// memory.
-    pub(crate) fn into_secret(self) -> Result<Secret<T>, Error> {
+    /// Open the secret for good and return it as an ordinary
+    /// [`Secret`]. Nothing is copied: the secret stays in the pages it
+    /// has, which keep full access from here on. Where sealing a page
+    /// undoes its lock, as on Windows, the lock is taken again.
+    ///
+    /// The way back is [`Sealed::try_from`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::SealFailed`] if the operating system would not open the
+    /// pages. The secret is wiped and dropped in that case.
+    ///
+    /// ```
+    /// use vault_lib::{ExposeSecret, Sealed};
+    ///
+    /// if let Ok(key) = Sealed::new([0x2Au8; 32]) {
+    ///     let key = key.into_secret()?;
+    ///     assert_eq!(key.expose_secret()[0], 0x2A);
+    /// }
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn into_secret(self) -> Result<Secret<T>, Error> {
         self.inner
             .into_inner()
             .map(Secret::from_inner)
@@ -229,6 +248,69 @@ impl Sealed<str> {
     /// As [`Sealed::from_secret`], for text.
     pub(crate) fn from_secret_str(secret: Secret<str>) -> Result<Self, Error> {
         Self::close(secret.into_inner().rehome_str(How::ALONE)?)
+    }
+}
+
+/// Seal a secret that is already stored. Its value moves to pages of
+/// its own and the memory it leaves is zeroed, so no second copy is
+/// made on the way.
+///
+/// The errors are those of [`Sealed::new`], and the secret is wiped and
+/// dropped if there is one.
+///
+/// ```
+/// use vault_lib::{Error, Sealed, Secret};
+///
+/// let key = Secret::from([0x2Au8; 32]);
+/// match Sealed::try_from(key) {
+///     Ok(key) => assert_eq!(key.with(|key| key[0])?, 0x2A),
+///     // Not every platform can take access away from memory.
+///     Err(Error::SealUnsupported) => {}
+///     Err(other) => return Err(other),
+/// }
+/// # Ok::<(), Error>(())
+/// ```
+impl<T: Wipe> TryFrom<Secret<T>> for Sealed<T> {
+    type Error = Error;
+
+    fn try_from(secret: Secret<T>) -> Result<Self, Error> {
+        Self::from_secret(secret)
+    }
+}
+
+/// As for a single value: the slice moves to pages of its own.
+///
+/// ```
+/// use vault_lib::{Sealed, SecretBytes};
+///
+/// let key = SecretBytes::from(vec![7u8; 32]);
+/// if let Ok(key) = Sealed::try_from(key) {
+///     assert_eq!(key.with(|key| key.len()), Ok(32));
+/// }
+/// ```
+impl<T: Wipe> TryFrom<Secret<[T]>> for Sealed<[T]> {
+    type Error = Error;
+
+    fn try_from(secret: Secret<[T]>) -> Result<Self, Error> {
+        Self::from_secret_slice(secret)
+    }
+}
+
+/// As for a single value: the text moves to pages of its own.
+///
+/// ```
+/// use vault_lib::{Sealed, SecretString};
+///
+/// let password = SecretString::from("hunter2");
+/// if let Ok(password) = Sealed::try_from(password) {
+///     assert_eq!(password.with(|password| password.len()), Ok(7));
+/// }
+/// ```
+impl TryFrom<Secret<str>> for Sealed<str> {
+    type Error = Error;
+
+    fn try_from(secret: Secret<str>) -> Result<Self, Error> {
+        Self::from_secret_str(secret)
     }
 }
 

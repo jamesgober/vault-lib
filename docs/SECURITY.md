@@ -23,6 +23,7 @@ report, a worker process inherits credentials it never needed. `vault-lib` close
 | Compared with `==` | There is no `PartialEq`. `matches` has no data-dependent exit. |
 | Left in freed memory | The value is wiped and its storage zeroed on drop, with writes the compiler cannot remove. |
 | Left behind by a move | The value is stored once and never moves. Moving a `Secret` moves a pointer. |
+| Left behind when a buffer grows | A `SecretBuffer` moves to a bigger block and zeroes the one it left. A `Vec` or `String` frees it as it is. |
 | Left in a `String` or `Vec` you passed in | The source buffer is wiped, spare capacity included, before it is freed. |
 | Written to swap | The storage is locked in RAM where the system allows. |
 | Written to a crash dump | The storage is left out of dumps on Linux, Android and Windows. |
@@ -120,6 +121,8 @@ How it is checked:
   are intact, and that the child can go on making and dropping secrets.
 - Tests that fill and release the pool from many threads check that no two secrets overlap and
   that released memory is zero before it is reused.
+- The tests for the growing buffer look at each block at the moment it is given back, and check
+  that it is zero.
 - The test for sealed secrets starts a child process that reads a sealed secret's memory outside
   a read, and checks that the operating system stopped the child. A second child reads inside a
   read and must finish normally, so a failure of the first is the seal and not the test.

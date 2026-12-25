@@ -50,6 +50,28 @@
 //! secret, [`Protection::supported`] what the platform can do, and
 //! [`Secret::strict`] refuses to store a value that could not be locked.
 //!
+//! # A secret that grows
+//!
+//! A [`SecretBuffer`] takes a secret a piece at a time: a password as
+//! it is typed, a key file as it is read. A `Vec` that outgrows its
+//! buffer frees the old one with the secret still in it. A
+//! `SecretBuffer` moves to a bigger block of protected memory and
+//! zeroes the one it left.
+//!
+//! ```
+//! use vault_lib::{ExposeSecret, SecretBuffer};
+//!
+//! let mut password = SecretBuffer::new();
+//! for key in "hunter22".chars() {
+//!     password.push_char(key);
+//! }
+//! password.pop_char(); // a backspace
+//!
+//! let password = password.into_string()?;
+//! assert_eq!(password.expose_secret(), "hunter2");
+//! # Ok::<(), vault_lib::Error>(())
+//! ```
+//!
 //! # Two stronger protections
 //!
 //! With `std`, two more containers are there for the few secrets that
@@ -176,6 +198,7 @@ extern crate alloc;
 #[cfg(all(test, not(feature = "std")))]
 extern crate std;
 
+mod buffer;
 mod ct;
 #[cfg(feature = "std")]
 mod encrypted;
@@ -196,6 +219,7 @@ mod serde_impl;
 #[cfg(feature = "zeroize")]
 mod zeroize_impl;
 
+pub use crate::buffer::SecretBuffer;
 pub use crate::ct::constant_time_eq;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]

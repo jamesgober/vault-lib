@@ -11,6 +11,48 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+A secret that grows. `SecretBuffer` takes a secret a piece at a time and leaves no copy behind
+when it has to move to a bigger block.
+
+### Added
+
+- `SecretBuffer`: secret bytes that can grow, for a password typed one key at a time, a key
+  file read from disk, or a token put together from parts. It grows by moving to a bigger block
+  of protected memory and zeroing the block it left. Bytes that are removed are zeroed, and the
+  room past the end is always zero. Works without `std`.
+  - Making: `new`, `with_capacity`, `reserve`.
+  - Adding: `push`, `extend_from_slice`, `push_str`, `push_char`, `extend_with` for a source
+    that fills a slice, `read_from` for a `std::io::Read`, and `core::fmt::Write`, so `write!`
+    formats straight into protected memory.
+  - Removing: `pop`, `pop_char`, `truncate`, `clear`.
+  - Reading: `len`, `is_empty`, `capacity`, `expose_secret`, `expose_secret_mut`, `with`,
+    `matches`, `protection`.
+  - Finishing: `into_bytes`, `into_string`, `SecretBytes::from(buffer)`.
+- A `SecretBuffer` goes into a vault as it is, sealed and encrypted entries included, and is
+  read back as `[u8]`. `Encrypted::new` takes one too.
+- `Sealed::try_from(secret)`: seal a `Secret` that is already stored. The value moves to pages
+  of its own and the memory it leaves is zeroed. For `Secret<T>`, `Secret<[T]>` and
+  `Secret<str>`.
+- `Sealed::into_secret`: open a sealed secret for good and get an ordinary `Secret` over the
+  same memory.
+
+### Changed
+
+- An empty secret no longer pays for a fill or a copy of nothing. `SecretBytes::zeroed(0)` took
+  about 100 ns on Windows and takes 5 ns now, and a secret made from an empty `Vec`, `String`
+  or box skips the same step.
+
+### Notes
+
+- Code written for 0.3 compiles unchanged.
+- `SecretBuffer` has `core::fmt::Write` and not `std::io::Write`. With both in scope `write!`
+  cannot tell which is meant, and `fmt::Write` is the one that works without `std`. Use
+  `extend_from_slice` for bytes.
+- A buffer doubles its room when it runs out, so it can hold up to twice what is in it, all of
+  it locked memory. `into_bytes` and `into_string` give back the spare.
+
 ## [0.3.0] - 2026-12-25
 
 A vault entry can be kept sealed or encrypted. One option on the entry does it, and reading,
@@ -196,7 +238,8 @@ secrets that warrant them, and a vault of named secrets for many threads.
 - The vault compares tokens and keys. It does not check passwords: store a password hash and
   let the hashing function compare.
 
-[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/jamesgober/vault-lib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/vault-lib/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/vault-lib/releases/tag/v0.1.0
