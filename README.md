@@ -129,7 +129,7 @@ fn main() -> Result<(), Error> {
 | | `Secret` | `Sealed` | `Encrypted` |
 |---|---|---|---|
 | Between reads | readable by anything that has the address | no access: a stray read stops the process | ciphertext |
-| A read costs | a pointer dereference | two system calls, about 2.6 µs | one pass of your cipher, about 1.1 µs for 32 bytes |
+| A read costs | a pointer dereference | two system calls, about 2.4 µs | one pass of your cipher, about 1.1 µs for 32 bytes |
 | Memory | 16 bytes and up, in shared pages | a page of its own and two guard pages | the secret twice, plus nonce and tag |
 | Needs | nothing | Linux, Android, an Apple system or Windows | a cipher you supply |
 
@@ -427,17 +427,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-vault-lib = "0.4"
+vault-lib = "0.5"
 
 # With optional features:
-vault-lib = { version = "0.4", features = [
+vault-lib = { version = "0.5", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-vault-lib = { version = "0.4", default-features = false }
+vault-lib = { version = "0.5", default-features = false }
 ```
 
 ## Quick Start
@@ -486,28 +486,31 @@ fn main() {
 
 The single secret, the sealed and encrypted secrets, the growing buffer and the vault are all
 here and tested. 0.2 made the vault shorter to use, 0.3 lets a vault entry be kept sealed or
-encrypted, and 0.4 adds `SecretBuffer`. Before 1.0 I still want fork exclusion for types of your
-own, and then time in real use. 0.x releases may change the API; every change is listed in the
+encrypted, 0.4 adds `SecretBuffer`, and 0.5 makes small secrets cheap to make and drop from many
+threads at once. Before 1.0 I still want fork exclusion for types of your own, and then time in
+real use. 0.x releases may change the API; every change is listed in the
 [changelog](./CHANGELOG.md) with how to move over.
 
 ## Performance
 
 On the machine these were measured on (Windows 11, x86-64, busy with other work at the time),
-reading a 32-byte key costs the same as reading it through a `Box`: about 1.5 ns in this run.
-Making and dropping one takes 28 ns, against 37 ns for a `Box` and 42 ns for `secrecy`. A secret
-larger than a quarter of a chunk (4 KiB on most systems) gets a mapping of its own, which costs
-system calls.
+reading a 32-byte key costs the same as reading it through a `Box`: about 1 ns. Making and
+dropping one takes 14 ns, against 31 ns for a `Box` and 34 ns for `secrecy`, and 23 ns when
+eight threads do it at once. That holds for secrets of 64 bytes or less; a larger one takes a
+lock, and 128 bytes costs 54 ns alone and about 1 µs under eight threads that do nothing else.
+A secret larger than a quarter of a chunk (4 KiB on most systems) gets a mapping of its own,
+which costs system calls.
 
-A `SecretBuffer` filled with 32 bytes and finished costs 34 ns. Growing one to 4 KiB a byte at
-a time takes 11 µs where a `Vec` takes 3.3 µs: the difference is the zeroing of each block it
+A `SecretBuffer` filled with 32 bytes and finished costs 24 ns. Growing one to 4 KiB a byte at
+a time takes 13.5 µs where a `Vec` takes 4.1 µs: the difference is the zeroing of each block it
 leaves.
 
-The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 2.6 µs
+The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 2.4 µs
 and of an `Encrypted` one about 1.1 µs for 32 bytes with ChaCha20-Poly1305.
 
-Reading a key from the vault takes 28 ns by name and 15 ns through a handle on one thread, next
-to 21 ns for a `RwLock<HashMap>`. With eight threads reading the same key it takes 38 ns by name
-and 17 ns through a handle, where a `RwLock<HashMap>` takes 411 ns and a `Mutex<HashMap>` 1.08 µs.
+Reading a key from the vault takes 29 ns by name and 15 ns through a handle on one thread, next
+to 21 ns for a `RwLock<HashMap>`. With eight threads reading the same key it takes 52 ns by name
+and 19 ns through a handle, where a `RwLock<HashMap>` takes 245 ns and a `Mutex<HashMap>` 700 ns.
 A sealed vault entry reads in about 2 µs and an encrypted one in about 1 µs, the same as the
 containers on their own.
 A quiet machine gives lower figures in the same order. The full tables and the method are in

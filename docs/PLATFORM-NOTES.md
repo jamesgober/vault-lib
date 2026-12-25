@@ -88,6 +88,11 @@ an array.
 Locks are not inherited across `fork`. In the child the crate asks for them again from its
 `pthread_atfork` handler.
 
+Each thread keeps a few small empty blocks for its next secrets. The forking thread gives its own
+back in the child. The ones other threads were keeping stay set aside there, because those
+threads do not exist in the child to return them: at most 256 bytes for each thread the parent
+had.
+
 `vfork`, `posix_spawn` and `fork` followed at once by `exec` do not keep a copy of the parent's
 memory around in any case. `std::process::Command` is one of these.
 

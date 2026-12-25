@@ -11,6 +11,35 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+Small secrets are cheap to make and drop from many threads at once. Nothing in the API changed.
+
+### Changed
+
+- Each thread keeps the last few small blocks its dropped secrets were in, zeroed, and uses them
+  for its next secrets without going to the pool's lock. Up to four blocks of 64 bytes or less.
+  - One thread making and dropping a 32-byte key: 28 ns before, 13.5 ns now.
+  - Eight threads doing it at once: 644 ns before, 23 ns now.
+  - Eight threads with about a microsecond of other work between secrets: 1.8 µs spent on the
+    secret before, under 20 ns now.
+- What was slow before was not the wait for the lock. Each call pulled the pool's bookkeeping
+  from the cache of the processor that used it last.
+
+### Notes
+
+- Code written for 0.4 compiles unchanged.
+- A kept block is zero and holds no secret. It is locked memory that no other thread can use
+  until the thread makes room or ends: at most 256 bytes a thread.
+- Secrets larger than 64 bytes still go through the pool's lock, and still pay for it when many
+  threads make them at once: about 1 µs for 128 bytes with eight threads that do nothing else.
+- Eight threads making and dropping 16-byte secrets with nothing between still take 229 ns each.
+  That looks like neighbouring blocks sharing a cache line, not the lock.
+- In a forked child the blocks that other threads were keeping stay set aside. Those threads do
+  not exist there to give them back.
+- `perf/benches/pool.rs` measures all of this, and the tables in `docs/PERFORMANCE.md` were all
+  taken again on this version.
+
 ## [0.4.0] - 2026-12-25
 
 A secret that grows. `SecretBuffer` takes a secret a piece at a time and leaves no copy behind
@@ -238,7 +267,8 @@ secrets that warrant them, and a vault of named secrets for many threads.
 - The vault compares tokens and keys. It does not check passwords: store a password hash and
   let the hashing function compare.
 
-[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/jamesgober/vault-lib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jamesgober/vault-lib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/vault-lib/compare/v0.1.0...v0.2.0

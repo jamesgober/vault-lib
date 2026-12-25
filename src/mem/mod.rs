@@ -24,7 +24,7 @@ use crate::wipe::{zero_raw, Wipe};
 use crate::{Error, Protection};
 
 /// Where a block came from: 0 for the global allocator (or no memory at
-/// all, for a zero-sized value), otherwise the pool chunk's id plus one.
+/// all, for a zero-sized value), otherwise the tag the pool gave with it.
 type Origin = u32;
 
 /// What a value on the heap gets from the system: nothing, except that a
@@ -95,7 +95,7 @@ fn acquire(
     #[cfg(feature = "std")]
     {
         if let Some(lease) = pool::alloc(size, align, how, zeroable)? {
-            return Ok((lease.ptr, lease.chunk + 1));
+            return Ok((lease.ptr, lease.tag));
         }
     }
     #[cfg(not(feature = "std"))]
@@ -153,10 +153,10 @@ unsafe fn release(ptr: *mut u8, size: usize, align: usize, origin: Origin) {
         unsafe { heap_dealloc(ptr, Layout::from_size_align_unchecked(size, align)) };
     } else {
         #[cfg(feature = "std")]
-        // SAFETY: a non-zero origin is a pool chunk id plus one, and the
-        // block is the one the pool handed out for it.
+        // SAFETY: a non-zero origin is the tag the pool gave with the
+        // block, and the block is the one it handed out.
         unsafe {
-            pool::free(origin - 1, ptr, size);
+            pool::free(origin, ptr, size);
         }
     }
 }
@@ -533,7 +533,7 @@ impl<T: ?Sized + Wipe> SecureBox<T> {
         }
         #[cfg(feature = "std")]
         {
-            pool::protection(self.origin - 1)
+            pool::protection(self.origin)
         }
         #[cfg(not(feature = "std"))]
         {
@@ -567,7 +567,7 @@ impl<T: ?Sized + Wipe> SecureBox<T> {
         }
         // SAFETY: the origin names the chunk this box's block came from
         // and still owns; the caller vouches for how the value is used.
-        unsafe { pool::protect(self.origin - 1, access) }
+        unsafe { pool::protect(self.origin, access) }
     }
 
     /// Give the value's pages full access again, to stay that way, and
@@ -586,7 +586,7 @@ impl<T: ?Sized + Wipe> SecureBox<T> {
         }
         // SAFETY: the origin names the chunk this box's block came from
         // and still owns, and full access forbids nothing.
-        unsafe { pool::reopen(self.origin - 1) }
+        unsafe { pool::reopen(self.origin) }
     }
 }
 

@@ -121,6 +121,9 @@ How it is checked:
   are intact, and that the child can go on making and dropping secrets.
 - Tests that fill and release the pool from many threads check that no two secrets overlap and
   that released memory is zero before it is reused.
+- A thread keeps a few small blocks for its next secrets. They are zeroed like every block that
+  is given back, and tests that start and end thousands of threads check that each thread
+  returns what it kept, and that a secret dropped while its thread is ending is still wiped.
 - The tests for the growing buffer look at each block at the moment it is given back, and check
   that it is zero.
 - The test for sealed secrets starts a child process that reads a sealed secret's memory outside

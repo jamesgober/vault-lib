@@ -209,3 +209,105 @@ fn test_pool_reuse_after_drop_starts_from_zero() {
         assert!(fresh.expose_secret().iter().all(|&b| b == 0));
     }
 }
+
+#[test]
+fn test_pool_secrets_made_on_one_thread_are_dropped_on_another() {
+    // A block dropped by a thread that did not make it is kept by that
+    // thread and handed to its next secret. Nothing may overlap on the
+    // way, whichever thread a block ends up with.
+    let rounds = scaled(2_000);
+    let (send, receive) = std::sync::mpsc::channel::<(usize, Secret<[u8; 32]>)>();
+    let maker = thread::spawn(move || {
+        for round in 0..rounds {
+            let secret = Secret::from([(round % 251) as u8 + 1; 32]);
+            send.send((round, secret)).unwrap();
+        }
+    });
+    let mut own: Vec<(u8, SecretBytes)> = Vec::new();
+    for (round, secret) in receive {
+        assert_eq!(secret.expose_secret(), &[(round % 251) as u8 + 1; 32]);
+        drop(secret);
+        // This thread's next secret may land where that one was.
+        let mark = (round % 199) as u8 + 1;
+        own.push((mark, SecretBytes::from(vec![mark; 32])));
+        if own.len() > 8 {
+            let (mark, oldest) = own.remove(0);
+            assert_eq!(oldest.expose_secret(), &[mark; 32]);
+        }
+    }
+    maker.join().unwrap();
+    for (mark, secret) in own {
+        assert_eq!(secret.expose_secret(), &[mark; 32]);
+    }
+}
+
+#[test]
+fn test_pool_a_secret_in_a_thread_local_is_dropped_when_its_thread_ends() {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Vec<Secret<[u8; 32]>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    // The thread-local's destructor drops secrets while the thread is
+    // being taken down, before or after the thread's own store of
+    // blocks has gone, depending on which was used first.
+    for pool_first in [true, false] {
+        let threads: Vec<_> = (0..scaled(200))
+            .map(|index| {
+                thread::spawn(move || {
+                    if pool_first {
+                        drop(Secret::from([1u8; 32]));
+                    }
+                    HELD.with(|held| {
+                        let mut held = held.borrow_mut();
+                        for _ in 0..6 {
+                            held.push(Secret::from([index as u8; 32]));
+                        }
+                    });
+                    if !pool_first {
+                        drop(Secret::from([1u8; 32]));
+                    }
+                    HELD.with(|held| held.borrow().len())
+                })
+            })
+            .collect();
+        for handle in threads {
+            assert_eq!(handle.join().unwrap(), 6);
+        }
+    }
+    // The pool is still whole.
+    let after = Secret::from([9u8; 32]);
+    assert_eq!(after.expose_secret(), &[9u8; 32]);
+}
+
+#[test]
+fn test_pool_threads_that_come_and_go_leave_nothing_behind() {
+    // Every thread ends with small blocks it was keeping. They have to
+    // go back to the pool, or locked memory runs out a thread at a time.
+    let could_lock = SecretBytes::strict(vec![1u8; 32]).is_ok();
+    let at_once = if cfg!(miri) { 8 } else { 50 };
+    for _ in 0..(scaled(4_000) / 50).max(2) {
+        let threads: Vec<_> = (0..at_once)
+            .map(|index| {
+                thread::spawn(move || {
+                    let secrets: Vec<Secret<[u8; 64]>> =
+                        (0..4).map(|_| Secret::from([index as u8; 64])).collect();
+                    secrets
+                        .iter()
+                        .all(|secret| secret.expose_secret() == &[index as u8; 64])
+                })
+            })
+            .collect();
+        for handle in threads {
+            assert!(handle.join().unwrap());
+        }
+    }
+    if could_lock {
+        let strict = SecretBytes::strict(vec![1u8; 32]).unwrap();
+        assert!(strict.protection().locked);
+        // And a run of ordinary secrets is still locked too.
+        let keys: Vec<Secret<[u8; 64]>> = (0..64).map(|i| Secret::from([i as u8; 64])).collect();
+        assert!(keys.iter().all(|key| key.protection().locked));
+    }
+}

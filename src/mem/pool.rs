@@ -17,10 +17,17 @@
 //! other is inherited as usual and holds everything else, because a
 //! value with pointers in it would be broken, not hidden, by zeroing.
 //!
-//! One lock guards the whole pool. It is only taken to create or drop a
+//! One lock guards the whole pool. It is taken to create or drop a
 //! secret or to ask about its protection, never to read one.
+//!
+//! Most small secrets do not get as far as the lock. Each thread keeps
+//! the last few small blocks it gave back, already zeroed, and hands
+//! them out again to itself. Without that, threads that make and drop
+//! secrets at the same time pass the pool's bookkeeping from one
+//! processor's cache to the next on every call, which costs far more
+//! than the bookkeeping does.
 
-use core::cell::UnsafeCell;
+use core::cell::{Cell, UnsafeCell};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::vec::Vec;
@@ -34,12 +41,32 @@ const GRANULE: usize = 16;
 /// Data bytes in a shared chunk, before rounding up to whole pages.
 const SHARED_DATA: usize = 16 * 1024;
 
+/// Blocks a thread keeps for itself.
+const KEEP: usize = 4;
+/// The largest block a thread keeps, in granules: 64 bytes.
+const KEEP_GRANULES: usize = 4;
+
+/// Set in a tag when the block's chunk is shared and locked, which is
+/// the only kind of block a thread keeps. A kept block can then serve
+/// any request, a strict one included.
+const KEEPABLE: u32 = 1 << 31;
+/// Set in a tag when the block's chunk is wiped in a forked child.
+const WIPED: u32 = 1 << 30;
+/// The rest of a tag: the chunk's id plus one.
+const ID: u32 = WIPED - 1;
+
 /// A block handed out by the pool.
 pub(crate) struct Lease {
     /// Start of the block.
     pub(crate) ptr: NonNull<u8>,
-    /// The chunk it came from, for [`free`] and [`protection`].
-    pub(crate) chunk: u32,
+    /// What [`free`], [`protect`], [`reopen`] and [`protection`] are
+    /// given to find the block's chunk. Never zero.
+    pub(crate) tag: u32,
+}
+
+/// The chunk a tag names.
+fn chunk_of(tag: u32) -> u32 {
+    (tag & ID).wrapping_sub(1)
 }
 
 struct Chunk {
@@ -188,6 +215,10 @@ unsafe extern "C" fn fork_child() {
         }
     }
     inner.lock_exhausted = false;
+    // What this thread kept was tagged as locked, which may no longer
+    // be so. The blocks other threads kept stay marked as used: those
+    // threads do not exist here to give them back.
+    kept::empty(|block| inner.give_back(block));
     POOL.lock.unlock();
 }
 
@@ -238,6 +269,11 @@ impl Inner {
         wipe_on_fork: bool,
         try_lock: bool,
     ) -> Option<Chunk> {
+        // A tag has room for this many chunks, which is more address
+        // space than there is.
+        if self.vacant.is_empty() && self.chunks.len() >= (ID - 1) as usize {
+            return None;
+        }
         let map = sys::map_guarded(data_len)?;
         if !self.hooked {
             self.hooked = true;
@@ -265,6 +301,20 @@ impl Inner {
             no_dump,
             no_fork,
         })
+    }
+
+    /// The tag for a block of chunk `id`.
+    fn tag(&self, id: u32) -> u32 {
+        let mut tag = id + 1;
+        if let Some(Some(chunk)) = self.chunks.get(id as usize) {
+            if !chunk.dedicated && chunk.locked {
+                tag |= KEEPABLE;
+            }
+            if chunk.wipe_on_fork {
+                tag |= WIPED;
+            }
+        }
+        tag
     }
 
     /// Give a chunk an id.
@@ -337,7 +387,10 @@ impl Inner {
             if self.spare == Some(id) {
                 self.spare = None;
             }
-            return Some(Lease { ptr, chunk: id });
+            return Some(Lease {
+                ptr,
+                tag: self.tag(id),
+            });
         }
         None
     }
@@ -385,6 +438,11 @@ pub(crate) fn alloc(
     if align > page {
         return if strict { Err(refusal()) } else { Ok(None) };
     }
+    if !how.alone && size <= KEEP_GRANULES * GRANULE {
+        if let Some(lease) = kept::take(size.div_ceil(GRANULE), align, zeroable) {
+            return Ok(Some(lease));
+        }
+    }
     with(|inner| {
         // A large secret gets a mapping of its own, and so does one that
         // asks for it.
@@ -403,7 +461,10 @@ pub(crate) fn alloc(
             // SAFETY: a mapping's data pointer is never null.
             let ptr = unsafe { NonNull::new_unchecked(chunk.map.data) };
             let id = inner.adopt(chunk);
-            return Ok(Some(Lease { ptr, chunk: id }));
+            return Ok(Some(Lease {
+                ptr,
+                tag: inner.tag(id),
+            }));
         }
 
         let need = size.div_ceil(GRANULE);
@@ -457,29 +518,47 @@ pub(crate) fn alloc(
 /// # Safety
 ///
 /// `ptr` and `size` must be exactly what [`alloc`] returned and was
-/// asked for, `chunk` the lease's chunk, the caller must have zeroed the
+/// asked for, `tag` the lease's tag, the caller must have zeroed the
 /// block's `size` bytes, and the block must not be used again.
-pub(crate) unsafe fn free(chunk: u32, ptr: *mut u8, size: usize) {
-    with(|inner| {
-        let Some(found) = inner
-            .chunks
-            .get_mut(chunk as usize)
-            .and_then(Option::as_mut)
-        else {
+pub(crate) unsafe fn free(tag: u32, ptr: *mut u8, size: usize) {
+    let Some(ptr) = NonNull::new(ptr) else {
+        return;
+    };
+    let need = size.div_ceil(GRANULE);
+    let block = Kept { ptr, tag, need };
+    let back = if tag & KEEPABLE != 0 && need <= KEEP_GRANULES {
+        // The thread keeps this block. If it had no room, the block it
+        // has kept longest goes back in its place.
+        kept::put(block)
+    } else {
+        Some(block)
+    };
+    if let Some(block) = back {
+        with(|inner| inner.give_back(&block));
+    }
+}
+
+impl Inner {
+    /// Mark a block free again. The block is zero, and nothing uses it.
+    fn give_back(&mut self, block: &Kept) {
+        let chunk = chunk_of(block.tag);
+        let Some(found) = self.chunks.get_mut(chunk as usize).and_then(Option::as_mut) else {
             return;
         };
         if found.dedicated {
-            inner.release(chunk);
+            self.release(chunk);
             return;
         }
-        let need = size.div_ceil(GRANULE);
-        let start = (ptr as usize - found.map.data as usize) / GRANULE;
-        // Free granules are always zero: nothing but the block's `size`
-        // bytes was ever written, and the caller has zeroed those.
-        // SAFETY: the block is `size` readable bytes of the chunk.
-        debug_assert!(unsafe { core::slice::from_raw_parts(ptr, size) }
-            .iter()
-            .all(|&b| b == 0));
+        let need = block.need;
+        let start = (block.ptr.as_ptr() as usize - found.map.data as usize) / GRANULE;
+        // Free granules are always zero: nothing but the block's bytes
+        // was ever written, and the caller has zeroed those.
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: the block is `need` granules of the chunk's data.
+            let bytes = unsafe { core::slice::from_raw_parts(block.ptr.as_ptr(), need * GRANULE) };
+            debug_assert!(bytes.iter().all(|&b| b == 0));
+        }
         set_bits(&mut found.bits, start, need, false);
         let was_full = found.used == found.granules;
         found.used -= need;
@@ -487,25 +566,132 @@ pub(crate) unsafe fn free(chunk: u32, ptr: *mut u8, size: usize) {
         let empty = found.used == 0;
         let locked = found.locked;
         if was_full {
-            inner.open.push(chunk);
+            self.open.push(chunk);
         }
         if !empty {
             return;
         }
-        match inner.spare {
-            None => inner.spare = Some(chunk),
+        match self.spare {
+            None => self.spare = Some(chunk),
             Some(spare) if spare == chunk => {}
             // Keep one empty chunk, and prefer a locked one.
             Some(spare) => {
-                if locked && !inner.is_locked(spare) {
-                    inner.release(spare);
-                    inner.spare = Some(chunk);
+                if locked && !self.is_locked(spare) {
+                    self.release(spare);
+                    self.spare = Some(chunk);
                 } else {
-                    inner.release(chunk);
+                    self.release(chunk);
                 }
             }
         }
-    });
+    }
+}
+
+/// A block that is not in use: one a thread is keeping, or one on its
+/// way back to the pool.
+#[derive(Clone, Copy)]
+struct Kept {
+    ptr: NonNull<u8>,
+    tag: u32,
+    /// Granules in the block.
+    need: usize,
+}
+
+/// The blocks each thread keeps for itself.
+///
+/// A kept block is still marked as used in its chunk, so nothing else
+/// is given it, and it is zero, as every free block is. It goes back to
+/// the pool when the thread makes room for a newer one or ends.
+mod kept {
+    use super::{with, Cell, Kept, Lease, GRANULE, KEEP, WIPED};
+
+    struct Shelf {
+        blocks: [Cell<Option<Kept>>; KEEP],
+        /// Where the next block goes once every place is taken: the
+        /// one that has been kept longest.
+        next: Cell<usize>,
+    }
+
+    impl Drop for Shelf {
+        fn drop(&mut self) {
+            if self.blocks.iter().any(|slot| slot.get().is_some()) {
+                with(|inner| {
+                    for slot in &self.blocks {
+                        if let Some(block) = slot.take() {
+                            inner.give_back(&block);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    std::thread_local! {
+        static SHELF: Shelf = const {
+            Shelf {
+                blocks: [
+                    Cell::new(None),
+                    Cell::new(None),
+                    Cell::new(None),
+                    Cell::new(None),
+                ],
+                next: Cell::new(0),
+            }
+        };
+    }
+
+    /// A kept block of exactly `need` granules, of the kind asked for.
+    pub(super) fn take(need: usize, align: usize, zeroable: bool) -> Option<Lease> {
+        SHELF
+            .try_with(|shelf| {
+                for slot in &shelf.blocks {
+                    let Some(block) = slot.get() else { continue };
+                    if block.need == need
+                        && (block.tag & WIPED != 0) == zeroable
+                        && (block.ptr.as_ptr() as usize) % align.max(GRANULE) == 0
+                    {
+                        slot.set(None);
+                        return Some(Lease {
+                            ptr: block.ptr,
+                            tag: block.tag,
+                        });
+                    }
+                }
+                None
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// Keep `block`. Returns the block that has to go back to the pool:
+    /// the one this displaced, or `block` itself if the thread is ending
+    /// and keeps nothing any more.
+    pub(super) fn put(block: Kept) -> Option<Kept> {
+        SHELF
+            .try_with(|shelf| {
+                for slot in &shelf.blocks {
+                    if slot.get().is_none() {
+                        slot.set(Some(block));
+                        return None;
+                    }
+                }
+                let oldest = shelf.next.get();
+                shelf.next.set((oldest + 1) % KEEP);
+                shelf.blocks[oldest].replace(Some(block))
+            })
+            .unwrap_or(Some(block))
+    }
+
+    /// Hand every block this thread keeps to `f` and keep none.
+    pub(super) fn empty(mut f: impl FnMut(&Kept)) {
+        let _ = SHELF.try_with(|shelf| {
+            for slot in &shelf.blocks {
+                if let Some(block) = slot.take() {
+                    f(&block);
+                }
+            }
+        });
+    }
 }
 
 /// Change the access of the pages a block has to itself.
@@ -515,10 +701,10 @@ pub(crate) unsafe fn free(chunk: u32, ptr: *mut u8, size: usize) {
 ///
 /// # Safety
 ///
-/// `chunk` must be the chunk of a live block the caller owns, and
-/// nothing may be using the block in a way the new access forbids.
-pub(crate) unsafe fn protect(chunk: u32, access: Access) -> bool {
-    let map = with(|inner| match inner.chunks.get(chunk as usize) {
+/// `tag` must be the tag of a live block the caller owns, and nothing
+/// may be using the block in a way the new access forbids.
+pub(crate) unsafe fn protect(tag: u32, access: Access) -> bool {
+    let map = with(|inner| match inner.chunks.get(chunk_of(tag) as usize) {
         Some(Some(chunk)) if chunk.dedicated => Some(chunk.map),
         _ => None,
     });
@@ -541,16 +727,16 @@ pub(crate) unsafe fn protect(chunk: u32, access: Access) -> bool {
 ///
 /// # Safety
 ///
-/// `chunk` must be the chunk of a live block the caller owns.
-pub(crate) unsafe fn reopen(chunk: u32) -> bool {
+/// `tag` must be the tag of a live block the caller owns.
+pub(crate) unsafe fn reopen(tag: u32) -> bool {
     // SAFETY: the caller owns the block, and full access forbids
     // nothing.
-    if !unsafe { protect(chunk, Access::ReadWrite) } {
+    if !unsafe { protect(tag, Access::ReadWrite) } {
         return false;
     }
     if !sys::SEAL_KEEPS_LOCK {
         with(|inner| {
-            if let Some(Some(found)) = inner.chunks.get_mut(chunk as usize) {
+            if let Some(Some(found)) = inner.chunks.get_mut(chunk_of(tag) as usize) {
                 if found.locked {
                     // SAFETY: the range is the data of a live mapping,
                     // committed and readable again.
@@ -563,9 +749,13 @@ pub(crate) unsafe fn reopen(chunk: u32) -> bool {
 }
 
 /// What the operating system did for the chunk a block lives in.
-pub(crate) fn protection(chunk: u32) -> Protection {
+pub(crate) fn protection(tag: u32) -> Protection {
     with(|inner| {
-        let Some(found) = inner.chunks.get(chunk as usize).and_then(Option::as_ref) else {
+        let Some(found) = inner
+            .chunks
+            .get(chunk_of(tag) as usize)
+            .and_then(Option::as_ref)
+        else {
             return Protection::NONE;
         };
         Protection {
@@ -627,6 +817,152 @@ mod tests {
         assert_eq!(first_used(&bits, 70, 58), None);
         set_bits(&mut bits, 60, 10, false);
         assert_eq!(bits, [0, 0]);
+    }
+
+    /// A block of `size` bytes for plain data, as a secret would get.
+    fn block(size: usize) -> Lease {
+        alloc(size, 1, How::PLAIN, true).unwrap().unwrap()
+    }
+
+    /// Give a block back the way a secret does: zero, then free.
+    fn give(lease: &Lease, size: usize) {
+        // SAFETY: the block is `size` writable bytes that this test
+        // owns and does not use again.
+        unsafe {
+            core::ptr::write_bytes(lease.ptr.as_ptr(), 0, size);
+            free(lease.tag, lease.ptr.as_ptr(), size);
+        }
+    }
+
+    #[test]
+    fn test_a_tag_names_its_chunk_and_is_never_zero() {
+        for id in [0u32, 1, 77, ID - 2] {
+            for flags in [0, KEEPABLE, WIPED, KEEPABLE | WIPED] {
+                let tag = (id + 1) | flags;
+                assert_ne!(tag, 0);
+                assert_eq!(chunk_of(tag), id);
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_thread_gets_back_the_block_it_just_gave() {
+        std::thread::spawn(|| {
+            let first = block(32);
+            let at = first.ptr;
+            if first.tag & KEEPABLE == 0 {
+                // No locked memory to be had here, so nothing is kept.
+                give(&first, 32);
+                return;
+            }
+            // SAFETY: the block is 32 writable bytes.
+            unsafe { core::ptr::write_bytes(at.as_ptr(), 0xAB, 32) };
+            give(&first, 32);
+            // The same size comes back from the thread's own shelf.
+            let again = block(32);
+            assert_eq!(again.ptr, at);
+            assert_eq!(again.tag, first.tag);
+            // SAFETY: the block is 32 readable bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(again.ptr.as_ptr(), 32) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            // A different size, or the other kind of chunk, does not.
+            give(&again, 32);
+            let other = block(64);
+            assert_ne!(other.ptr, at);
+            let unlike = alloc(32, 1, How::PLAIN, false).unwrap().unwrap();
+            assert_ne!(unlike.ptr, at);
+            assert_eq!(unlike.tag & WIPED, 0);
+            give(&other, 64);
+            give(&unlike, 32);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_a_thread_keeps_a_few_small_blocks_and_no_large_ones() {
+        std::thread::spawn(|| {
+            let probe = block(16);
+            let keeps = probe.tag & KEEPABLE != 0;
+            give(&probe, 16);
+            if !keeps {
+                return;
+            }
+            // More blocks than there is room for: the ones kept longest
+            // go back to the pool, and the last few stay.
+            let blocks: Vec<Lease> = (0..KEEP + 3).map(|_| block(48)).collect();
+            let places: Vec<_> = blocks.iter().map(|lease| lease.ptr).collect();
+            for lease in &blocks {
+                give(lease, 48);
+            }
+            let mut kept = 0;
+            kept::empty(|block| {
+                kept += 1;
+                assert!(places.contains(&block.ptr) || block.need == 1);
+                with(|inner| inner.give_back(block));
+            });
+            assert_eq!(kept, KEEP);
+            // A block past the limit is never kept.
+            let large = block(KEEP_GRANULES * GRANULE + 1);
+            give(&large, KEEP_GRANULES * GRANULE + 1);
+            let mut kept = 0;
+            kept::empty(|_| kept += 1);
+            assert_eq!(kept, 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_a_kept_block_serves_a_request_with_an_alignment() {
+        std::thread::spawn(|| {
+            let first = alloc(64, 64, How::PLAIN, true).unwrap().unwrap();
+            assert_eq!(first.ptr.as_ptr() as usize % 64, 0);
+            give(&first, 64);
+            // Whatever comes next for a 64-byte alignment is aligned,
+            // kept block or not.
+            for _ in 0..8 {
+                let next = alloc(64, 64, How::PLAIN, true).unwrap().unwrap();
+                assert_eq!(next.ptr.as_ptr() as usize % 64, 0);
+                let odd = block(64);
+                give(&next, 64);
+                give(&odd, 64);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_threads_that_end_give_their_blocks_back() {
+        // Each thread leaves with blocks on its shelf. If they stayed
+        // marked as used, a few thousand threads would fill chunk after
+        // chunk: 4000 threads keeping 4 blocks of 64 bytes is 1 MiB.
+        // The interpreter is slow, so it gets a fraction of the threads:
+        // enough to run the path, too few to tell by the count.
+        let (rounds, at_once) = if cfg!(miri) { (2, 8) } else { (40, 100) };
+        let before = chunk_count();
+        for _ in 0..rounds {
+            let threads: Vec<_> = (0..at_once)
+                .map(|_| {
+                    std::thread::spawn(|| {
+                        let blocks: Vec<Lease> = (0..KEEP).map(|_| block(64)).collect();
+                        for lease in &blocks {
+                            give(lease, 64);
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        }
+        assert!(
+            chunk_count() <= before + 8,
+            "{} chunks before, {} after",
+            before,
+            chunk_count()
+        );
     }
 
     #[test]

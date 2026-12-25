@@ -6,17 +6,12 @@ next to the maps one would write without it, and how it was measured.
 ## Results
 
 Measured on 2026-12-25 on an x86-64 desktop running Windows 11, with Rust 1.100.0 and the release
-profile in `perf/Cargo.toml` (`opt-level = 3`, fat LTO, one codegen unit). The single secret and
-the sealed and encrypted secrets were measured on version 0.2.0 and their code has not changed
-since; the vault was measured again on version 0.3.0 and the growing buffer on version 0.4.0.
-Each figure is criterion's median. Other
-machines and systems will give other numbers; the comparison between rows is the useful part.
+profile in `perf/Cargo.toml` (`opt-level = 3`, fat LTO, one codegen unit), on version 0.5.0. Each
+figure is criterion's median. Other machines and systems will give other numbers; the comparison
+between rows is the useful part.
 
-The machine was busy with other work during this run, with most of its processors in use, so
-every figure is higher than it would be on a quiet machine, the plain rows included. The same
-benchmarks on 2026-12-20 for version 0.1.0, with the machine quieter, gave lower figures on
-almost every row, most by about a third, in the same order. Read each row against the plain row
-beside it.
+The machine was busy with other work during this run, so the figures move from run to run, the
+ones that are system calls most of all. Read each row against the plain row beside it.
 
 ### Reading
 
@@ -24,11 +19,11 @@ Folding the 32 bytes of a key into one byte.
 
 | | Time |
 |---|---|
-| `Box<[u8; 32]>` | 1.45 ns |
-| `secrecy::SecretBox<[u8; 32]>`, `expose_secret()` | 1.19 ns |
-| `vault_lib::Secret<[u8; 32]>`, `expose_secret()` | 1.46 ns |
-| `vault_lib::Secret<[u8; 32]>`, `with(...)` | 1.52 ns |
-| The same `vault-lib` secret read from 8 threads at once | 1.54 ns |
+| `Box<[u8; 32]>` | 1.04 ns |
+| `secrecy::SecretBox<[u8; 32]>`, `expose_secret()` | 1.05 ns |
+| `vault_lib::Secret<[u8; 32]>`, `expose_secret()` | 1.03 ns |
+| `vault_lib::Secret<[u8; 32]>`, `with(...)` | 1.04 ns |
+| The same `vault-lib` secret read from 8 threads at once | 1.04 ns |
 
 Reading a secret is a pointer dereference, the same as reading through a `Box`. No lock is taken
 and nothing is counted. The differences in this table are smaller than this run can resolve.
@@ -37,41 +32,63 @@ and nothing is counted. The differences in this table are smaller than this run 
 
 | | Plain | `secrecy` | `vault-lib` |
 |---|---|---|---|
-| 32-byte key | 37.4 ns (`Box`) | 41.8 ns | 28.1 ns |
-| 32-byte key, `Secret::strict` | | | 30.9 ns |
-| 32-byte key with 1,000 other secrets alive | | | 39.2 ns |
-| 16-byte string | 50.8 ns (`String`) | 39.3 ns | 29.5 ns |
-| 64 KiB of bytes | 4.0 µs (`Vec`) | | 62.4 µs |
+| 32-byte key | 30.8 ns (`Box`) | 34.2 ns | 13.5 ns |
+| 32-byte key, `Secret::strict` | | | 12.9 ns |
+| 32-byte key with 1,000 other secrets alive | | | 13.3 ns |
+| 16-byte string | 36.6 ns (`String`) | 36.1 ns | 11.9 ns |
+| 64 KiB of bytes | 0.48 µs (`Vec`) | | 66.7 µs |
 
-A small secret takes a block from a chunk that is already mapped and locked, so there is no system
-call on this path, and dropping it is a wipe and a bitmap update.
+A thread keeps the last few small blocks its dropped secrets were in, zeroed, and uses them for
+its next ones. So making a key takes a block the thread already has and dropping it is a wipe:
+no lock and no system call. Before 0.5 the same key took 28 ns, through the pool's lock.
+
+A block larger than 64 bytes comes from a chunk that is already mapped and locked, under the
+pool's lock: 54 ns for 128 bytes and 193 ns for 1 KiB, which includes zeroing the block as it
+is made and again as it is dropped.
 
 A secret larger than a quarter of a chunk (4 KiB on most systems) gets a mapping of its own. That
 is four or five system calls each way plus the page faults for fresh memory, which is where the
-62 µs goes. If you make large secrets at a high rate, keep them alive and reuse them.
+67 µs goes. If you make large secrets at a high rate, keep them alive and reuse them.
 
 ### Making and dropping from 8 threads at once
 
-Eight threads each make and drop a 32-byte value in a loop with nothing else to do. The figure is
-the time per operation one thread sees.
+Eight threads each make and drop a 32-byte value in a loop, with and without other work between
+one and the next. The figure is the time for one round as one thread sees it, the other work
+included.
 
-| | Time |
-|---|---|
-| `Box<[u8; 32]>` | 60 ns |
-| `vault_lib::Secret<[u8; 32]>` | 461 ns |
+| Between one secret and the next | `Box<[u8; 32]>` | `vault-lib` 0.4 | `vault-lib` 0.5 |
+|---|---|---|---|
+| Nothing | 33.9 ns | 644 ns | 22.8 ns |
+| About 0.12 µs of other work | 150 ns | 1.80 µs | 127 ns |
+| About 1.2 µs of other work | 1.24 µs | 2.98 µs | 1.22 µs |
 
-The pool has one lock, taken once to make a secret and once to drop it, so under this load the
-threads take turns. Real programs do other work between secrets and see far less of this. A
-per-thread cache would remove it and is on the list for before 1.0. Reading is not affected: it
-takes no lock.
+Before 0.5 every secret went through the pool's one lock. What cost the time was not the wait
+for it: each call pulled the pool's bookkeeping from the cache of the processor that used it
+last, and that got worse, not better, when the threads did other work in between. Now a thread
+takes a small block from its own store and nothing is shared.
+
+The store holds blocks of 64 bytes or less. Larger secrets still go through the lock, and under
+this load they still pay for it:
+
+| Size, nothing between | 1 thread | 8 threads |
+|---|---|---|
+| 16 bytes | 11.2 ns | 229 ns |
+| 64 bytes | 15.4 ns | 16.3 ns |
+| 128 bytes | 54.1 ns | 968 ns |
+| 1 KiB | 193 ns | 3.03 µs |
+
+The 16-byte row is a different effect, and I have not traced it to the end. The likely cause is
+that blocks that small sit four to a cache line, so eight threads writing to neighbouring blocks
+in a tight loop keep taking the line from each other; a 64-byte block has a line to itself. Reading is not affected by any of this:
+it takes no lock and writes nothing.
 
 ### Comparing
 
 | | Time |
 |---|---|
-| `==` on two equal 32-byte arrays | 1.14 ns |
-| `matches`, equal | 5.23 ns |
-| `matches`, first byte differs | 4.81 ns |
+| `==` on two equal 32-byte arrays | 0.84 ns |
+| `matches`, equal | 4.32 ns |
+| `matches`, first byte differs | 4.02 ns |
 
 `matches` costs about five times a plain comparison at this size. It does the same work whether
 the values match or differ in the first byte; the two figures differ by less than this run can
@@ -85,10 +102,10 @@ documentation of `Cipher` shows.
 
 | Read | 32 bytes | 4 KiB |
 |---|---|---|
-| `Secret` | 1.24 ns | |
-| `Sealed` | 2.58 µs | 2.27 µs |
-| `Sealed`, inside another read of the same secret | 25 ns | |
-| `Encrypted` | 1.06 µs | 4.20 µs |
+| `Secret` | 1.08 ns | |
+| `Sealed` | 2.38 µs | 2.01 µs |
+| `Sealed`, inside another read of the same secret | 29 ns | |
+| `Encrypted` | 1.15 µs | 4.16 µs |
 
 A sealed read is two system calls, one to open the pages and one to close them, and does not
 depend on the size of the secret. A read inside another read finds the pages open and pays only
@@ -97,22 +114,22 @@ decrypted copy, so it grows with the secret and is as fast as the cipher you giv
 
 | Make and drop, 32 bytes | Time |
 |---|---|
-| `Secret` | 27 ns |
-| `Sealed` | 9.2 µs |
-| `Encrypted` | 1.09 µs |
+| `Secret` | 14.5 ns |
+| `Sealed` | 11.8 µs |
+| `Encrypted` | 1.06 µs |
 
 A sealed secret maps, locks, closes, reopens and unmaps pages of its own. An encrypted one draws
 a nonce, runs the cipher once and takes two blocks from the pool.
 
 | 8 threads reading the same secret, time per read | Time |
 |---|---|
-| `Sealed` | 1.54 µs |
-| `Encrypted` | 1.91 µs |
+| `Sealed` | 1.74 µs |
+| `Encrypted` | 1.37 µs |
 
 Sealed readers share the open pages: they stay open while any read is going on, and only the
 first reader in and the last one out make a system call. Encrypted readers each need somewhere to
-decrypt to. One uses memory kept for the purpose and the others take a block from the pool for
-the length of the read, and the pool's lock is what the extra time is.
+decrypt to. One uses memory kept for the purpose and the others take a block for the length of
+the read, which for a secret of 64 bytes or less is a block the thread already has.
 
 ### The vault
 
@@ -123,14 +140,14 @@ One thread:
 
 | Case | Time |
 |---|---|
-| `RwLock<HashMap>` by name | 21.3 ns |
-| `Mutex<HashMap>` by name | 21.7 ns |
-| `vault.with(name, ...)` | 27.5 ns |
-| `vault.get(name)`, read, drop the guard | 35.3 ns |
-| `vault.matches(name, candidate)` | 29.5 ns |
-| `handle.with(...)` | 15.2 ns |
-| `handle.get()`, read, drop the guard | 23.0 ns |
-| `handle.with(...)` with an observer counting reads | 23.6 ns |
+| `RwLock<HashMap>` by name | 21.4 ns |
+| `Mutex<HashMap>` by name | 20.8 ns |
+| `vault.with(name, ...)` | 28.6 ns |
+| `vault.get(name)`, read, drop the guard | 34.2 ns |
+| `vault.matches(name, candidate)` | 27.2 ns |
+| `handle.with(...)` | 14.7 ns |
+| `handle.get()`, read, drop the guard | 21.7 ns |
+| `handle.with(...)` with an observer counting reads | 20.1 ns |
 
 These are calls the compiler inlined into the timing loop. In a binary where it did not inline
 `vault.get`, that row came out about 10 ns higher.
@@ -139,27 +156,28 @@ Eight threads reading the same key at once, time per read as one thread sees it:
 
 | Case | Time |
 |---|---|
-| `RwLock<HashMap>` by name | 411 ns |
-| `Mutex<HashMap>` by name | 1.08 µs |
-| `vault.with(name, ...)` | 38.1 ns |
-| `handle.with(...)` | 16.9 ns |
-| `handle.get()`, read, drop the guard | 24.0 ns |
-| `vault.with(name, ...)` while a ninth thread replaces the key in a loop | 127 ns |
+| `RwLock<HashMap>` by name | 245 ns |
+| `Mutex<HashMap>` by name | 700 ns |
+| `vault.with(name, ...)` | 52.2 ns |
+| `handle.with(...)` | 18.8 ns |
+| `handle.get()`, read, drop the guard | 28.2 ns |
+| `vault.with(name, ...)` while a ninth thread replaces the key in a loop | 124 ns |
 
 Alone, a vault read by name costs a few nanoseconds more than a map behind a lock, because it
 announces the reader and checks the entry on the way in and out, and a read through a handle
-costs less, because it skips the lookup. With eight threads the maps slow down by 19 and 50
-times, because every reader writes to the lock, and the vault barely moves, because a reader
-writes only to a slot of its own. That is the case the design is for. The last row is the
-worst case for readers: every replacement sends them back to the map, under its shared lock.
+costs less, because it skips the lookup. With eight threads the maps slow down by 11 and 34
+times, because every reader writes to the lock. The vault's read by name goes from 29 to 52 ns
+and a handle's from 15 to 19 ns, because a reader writes only to a slot of its own. That is the
+case the design is for. The last row is the worst case for readers: every replacement sends them
+back to the map, under its shared lock.
 
 Writing, one thread:
 
 | Case | Time |
 |---|---|
-| `insert` then `remove` | 356 ns |
-| `entry(name).replace().insert(...)` | 346 ns |
-| One-time `insert` then `take` | 492 ns |
+| `insert` then `remove` | 303 ns |
+| `entry(name).replace().insert(...)` | 294 ns |
+| One-time `insert` then `take` | 471 ns |
 
 A write makes a secret, an entry and a map slot, and wipes the old value. It takes the exclusive
 lock of one of sixteen maps, so writers to different names mostly do not meet.
@@ -174,17 +192,17 @@ tables above; the cipher is ChaCha20-Poly1305.
 
 | Case | Plain | `sealed()` | `encrypted()` |
 |---|---|---|---|
-| `vault.with(name, ...)` | 27.5 ns | 2.30 µs | 935 ns |
-| `handle.with(...)` | 15.2 ns | 1.94 µs | 956 ns |
-| `vault.get(name)`, read, drop the guard | 35.3 ns | 1.91 µs | 988 ns |
-| `vault.matches(name, candidate)` | 29.5 ns | 1.90 µs | 910 ns |
-| `insert` then `remove` | 356 ns | 9.13 µs | 1.20 µs |
+| `vault.with(name, ...)` | 28.6 ns | 2.45 µs | 1.19 µs |
+| `handle.with(...)` | 14.7 ns | 2.12 µs | 1.11 µs |
+| `vault.get(name)`, read, drop the guard | 34.2 ns | 2.30 µs | 1.14 µs |
+| `vault.matches(name, candidate)` | 27.2 ns | 2.17 µs | 1.05 µs |
+| `insert` then `remove` | 303 ns | 14 to 22 µs | 1.49 µs |
 
 A read of a sealed entry is the two system calls that open and close its pages, and a read of an
 encrypted one is one pass of the cipher; next to those the vault's own share is too small to
-see. These are the costs of `Sealed` and `Encrypted` on their own, listed further up. Plain
-entries cost what they did before the vault could keep entries any other way: the read cases
-were run against the 0.2.0 build, turn and turn about, and came out the same.
+see. These are the costs of `Sealed` and `Encrypted` on their own, listed further up. Storing a
+sealed entry is a dozen system calls, and on this machine it moved between 9 and 23 µs from one
+run to the next, on this version and the one before it alike.
 
 ### A secret that grows
 
@@ -193,19 +211,19 @@ were.
 
 | Case | `Vec<u8>` | `SecretBuffer` |
 |---|---|---|
-| Grow to 4096 bytes, one byte at a time | 3.31 µs | 11.1 µs |
-| Grow to 4096 bytes, 32 bytes at a time | 705 ns | 2.64 µs |
-| The same with `with_capacity(4096)` first | | 1.24 µs |
+| Grow to 4096 bytes, one byte at a time | 4.07 µs | 13.5 µs |
+| Grow to 4096 bytes, 32 bytes at a time | 828 ns | 2.96 µs |
+| The same with `with_capacity(4096)` first | | 1.59 µs |
 
 | A 32-byte secret | |
 |---|---|
-| `SecretBytes::from(slice)` | 22.4 ns |
-| `SecretBuffer::new`, add 32 bytes, `into_bytes` | 33.6 ns |
-| `SecretBuffer::new`, add 32 characters one at a time, `into_bytes` | 149 ns |
+| `SecretBytes::from(slice)` | 11.6 ns |
+| `SecretBuffer::new`, add 32 bytes, `into_bytes` | 24.2 ns |
+| `SecretBuffer::new`, add 32 characters one at a time, `into_bytes` | 163 ns |
 
 On the way to 4096 bytes the buffer takes eight blocks, each twice the last, and every block it
 leaves is zeroed with volatile writes before it is given back. That zeroing and the protected
-blocks are the difference from a `Vec`. A byte added to a buffer that has room costs under 3 ns.
+blocks are the difference from a `Vec`. A byte added to a buffer that has room costs about 3 ns.
 A block larger than 4 KiB is a mapping of its own, which costs system calls, so make room first
 with `with_capacity` for a secret that large.
 
@@ -227,6 +245,9 @@ with `with_capacity` for a secret that large.
 - **A growing buffer.** Its room doubles when it runs out, so a buffer can hold up to twice what
   is in it, and for the length of a move the old block and the new one both exist. All of it is
   locked memory. `into_bytes` and `into_string` give back the spare.
+- **What a thread keeps.** Up to four blocks of 64 bytes or less that its dropped secrets were
+  in, for its next ones: at most 256 bytes a thread. They are zero and hold no secret, but they
+  are locked memory that no other thread can use until the thread makes room or ends.
 - **A vault.** An empty vault is sixteen empty maps and a 4 KiB table of reader slots. An entry is
   its secret plus about a hundred bytes and its name.
 - **What threads remember.** Each thread that reads by name keeps a reference to the last entries
@@ -246,9 +267,10 @@ cargo bench --manifest-path perf/Cargo.toml --bench vault   # the vault
 cargo bench --manifest-path perf/Cargo.toml --bench guarded # sealed and encrypted secrets
 cargo bench --manifest-path perf/Cargo.toml --bench entries # sealed and encrypted vault entries
 cargo bench --manifest-path perf/Cargo.toml --bench buffer  # the growing buffer
+cargo bench --manifest-path perf/Cargo.toml --bench pool    # making and dropping from several threads
 ```
 
-Each of the five binaries is run on its own, with nothing else being built. The cases run one
+Each of the six binaries is run on its own, with nothing else being built. The cases run one
 after another and none holds more than a few hundred kilobytes; the largest binary peaked at
 11 MiB. Values and
 results pass through `black_box` so the compiler cannot fold the work away. The 8-thread cases
