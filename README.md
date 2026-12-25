@@ -57,7 +57,7 @@ assert_eq!(password.expose_secret().len(), 7);
 let first = key.with(|k| k[0]);
 
 // Compare a presented token without a data-dependent exit.
-assert!(password.ct_eq("hunter2"));
+assert!(password.matches("hunter2"));
 
 // Ask what the operating system did for this secret.
 println!("{:?}", key.protection());
@@ -146,23 +146,23 @@ does not carry it around. Every entry is a `Secret`, with everything above, plus
 
 ```rust
 use std::time::Duration;
-use vault_lib::{ExposeSecret, SecretBytes, SecretString, Vault};
+use vault_lib::{ExposeSecret, Vault};
 
 fn main() -> Result<(), vault_lib::Error> {
     let vault = Vault::new();
 
     // Lives until it is removed.
-    vault.insert("db.password", SecretString::from("hunter2"))?;
+    vault.insert("db.password", "hunter2")?;
 
     // Gone after its first use, or after ten minutes, whichever comes first.
     vault
         .entry("reset.code")
         .once()
         .expires_in(Duration::from_secs(600))
-        .insert(SecretString::from("481516"))?;
+        .insert("481516")?;
 
     // Never fetched: it can only be matched against and derived from.
-    vault.entry("master.key").private().insert(SecretBytes::from(vec![0x42; 32]))?;
+    vault.entry("master.key").private().insert(vec![0x42u8; 32])?;
 
     // Use a secret in place...
     let length = vault.with("db.password", |password: &str| password.len())?;
@@ -192,16 +192,17 @@ fn main() -> Result<(), vault_lib::Error> {
 | Saved | `entry(name).saved()` | as above; the bytes also go to the `Store` you supply |
 
 **Derived keys.** Keep one master key private and derive a named key for each purpose. The
-derivation goes through a small trait, `Kdf`, so the crate ships no cryptography of its own; the
-`crypt-io` feature supplies HKDF-SHA256 and HKDF-SHA512.
+derivation goes through a small trait, `Kdf`, so the crate ships no cryptography of its own. With
+the `crypt-io` feature a vault derives with HKDF-SHA256 (HKDF-SHA512 is there too); without it,
+give the vault your own function with `Vault::builder().kdf(...)`.
 
 ```rust,ignore
-use vault_lib::{HkdfSha256, SecretBytes, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
-vault.entry("master.key").private().insert(SecretBytes::from(master))?;
-vault.derive("cookie.key", &["master.key"], b"cookie signing v1", 32, &HkdfSha256)?;
-vault.derive("csrf.key", &["master.key"], b"csrf tokens v1", 32, &HkdfSha256)?;
+vault.entry("master.key").private().insert(master)?;
+vault.derive("cookie.key", "master.key", "cookie signing v1", 32)?;
+vault.derive("csrf.key", "master.key", "csrf tokens v1", 32)?;
 ```
 
 **Threads.** A vault is `Send + Sync` and cloning it gives another handle to the same entries.
@@ -275,7 +276,7 @@ the import:
 
 What `vault-lib` adds on top: storage that is locked, left out of dumps and hidden from forked
 children; a report of what was applied; a strict constructor; `Secret::from` for unboxed values;
-`with` and `with_mut`; `ct_eq`; and `Deserialize` errors that do not quote the value.
+`with` and `with_mut`; `matches`; and `Deserialize` errors that do not quote the value.
 
 What is different:
 
@@ -319,7 +320,7 @@ wrap it: `Secret::from(Zeroized(their_key))`.
   between guard pages. Thousands of small secrets share a few locked pages.
 - **Honest reporting** - `protection()` says what the system did, `Protection::supported()` what
   it can do, and `strict()` refuses a value that could not be locked.
-- **Timing-safe comparison** - `ct_eq` for tokens, keys and MAC tags. No `==`.
+- **Timing-safe comparison** - `matches` for tokens, keys and MAC tags. No `==`.
 - **Sealed secrets** - `Sealed` keeps a secret in pages that have no access between reads, so a
   stray pointer stops the process and gets nothing.
 - **Encrypted secrets** - `Encrypted` keeps a secret as ciphertext under a cipher you supply and
@@ -361,17 +362,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-vault-lib = "0.1"
+vault-lib = "0.2"
 
 # With optional features:
-vault-lib = { version = "0.1", features = [
+vault-lib = { version = "0.2", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-vault-lib = { version = "0.1", default-features = false }
+vault-lib = { version = "0.2", default-features = false }
 ```
 
 ## Quick Start
@@ -410,7 +411,7 @@ fn main() {
     assert_eq!(login.expose_secret().user, "ada");
 
     // Checking a presented token.
-    assert!(key.ct_eq([0x11; 32]));
+    assert!(key.matches([0x11; 32]));
 
     // Everything is wiped when it goes out of scope.
 }
@@ -418,23 +419,28 @@ fn main() {
 
 ## Status
 
-0.1 has everything I planned for 1.0: the single secret, the sealed and encrypted secrets, and
-the vault. What is left is time in real use. 0.x releases may change the API; changes are listed
-in the [changelog](./CHANGELOG.md).
+The single secret, the sealed and encrypted secrets and the vault are all here and tested. 0.2
+made the vault shorter to use: text and bytes go in as they are, and a key is derived in one
+short call. Before 1.0 I still want sealed and encrypted entries in the vault, a secret buffer
+that can grow, and fork exclusion for types of your own, and then time in real use. 0.x releases
+may change the API; every change is listed in the [changelog](./CHANGELOG.md) with how to move
+over.
 
 ## Performance
 
-On the machine these were measured on (Windows 11, x86-64), reading a 32-byte key takes 0.6 ns
-whether it is a plain `Box`, a `secrecy` secret or a `vault-lib` secret. Making and dropping one
-takes 18 ns, against 20 ns for a `Box` and 22 ns for `secrecy`. A secret larger than a quarter of
-a chunk (4 KiB on most systems) gets a mapping of its own, which costs system calls.
+On the machine these were measured on (Windows 11, x86-64, busy with other work at the time),
+reading a 32-byte key costs the same as reading it through a `Box`: about 1.5 ns in this run.
+Making and dropping one takes 28 ns, against 37 ns for a `Box` and 42 ns for `secrecy`. A secret
+larger than a quarter of a chunk (4 KiB on most systems) gets a mapping of its own, which costs
+system calls.
 
-The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 1.6 µs
-and of an `Encrypted` one about 0.9 µs for 32 bytes with ChaCha20-Poly1305.
+The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 2.6 µs
+and of an `Encrypted` one about 1.1 µs for 32 bytes with ChaCha20-Poly1305.
 
-Reading a key from the vault by name takes 20 ns on one thread. With eight threads reading the
-same key it takes 24 ns by name and 13 ns through a handle, where a `RwLock<HashMap>` takes 220 ns
-and a `Mutex<HashMap>` 1.3 µs. The full tables and the method are in
+Reading a key from the vault takes 31 ns by name and 17 ns through a handle on one thread, next
+to 24 ns for a `RwLock<HashMap>`. With eight threads reading the same key it takes 37 ns by name
+and 16 ns through a handle, where a `RwLock<HashMap>` takes 343 ns and a `Mutex<HashMap>` 961 ns.
+A quiet machine gives lower figures in the same order. The full tables and the method are in
 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
 
 ## Documentation & Resources

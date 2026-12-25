@@ -27,7 +27,10 @@ fn main() {
     println!("key checksum = {sum}");
 
     // Compare a presented token without leaking how much of it matched.
-    println!("token matches = {}", token.ct_eq([0xDE, 0xAD, 0xBE, 0xEF]));
+    println!(
+        "token matches = {}",
+        token.matches([0xDE, 0xAD, 0xBE, 0xEF])
+    );
 
     // What the operating system did, and what it can do here.
     println!("this secret: {:?}", key.protection());

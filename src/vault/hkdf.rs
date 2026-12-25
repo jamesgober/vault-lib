@@ -3,7 +3,8 @@
 use super::seams::{Kdf, KdfError};
 
 /// HKDF with SHA-256 (RFC 5869), for [derived](crate::EntryBuilder::derive)
-/// entries. Needs the `crypt-io` feature.
+/// entries. Needs the `crypt-io` feature, and is what a vault derives
+/// with under that feature unless it is given another function.
 ///
 /// The source entries are the input keying material and the label is
 /// the info. No salt is used, which RFC 5869 allows when the input is
@@ -11,17 +12,17 @@ use super::seams::{Kdf, KdfError};
 /// low-entropy secret. The longest key is 8,160 bytes.
 ///
 /// ```
-/// use vault_lib::{ExposeSecret, HkdfSha256, SecretBytes, Vault};
+/// use vault_lib::{ExposeSecret, Vault};
 ///
 /// let vault = Vault::new();
-/// vault.entry("master").private().insert(SecretBytes::from(vec![0x42u8; 32]))?;
+/// vault.entry("master").private().insert(vec![0x42u8; 32])?;
 ///
-/// vault.derive("cookie.key", &["master"], b"cookie signing v1", 32, &HkdfSha256)?;
-/// vault.derive("csrf.key", &["master"], b"csrf tokens v1", 32, &HkdfSha256)?;
+/// vault.derive("cookie.key", "master", "cookie signing v1", 32)?;
+/// vault.derive("csrf.key", "master", "csrf tokens v1", 32)?;
 ///
 /// let cookie = vault.take::<[u8]>("cookie.key")?;
 /// let csrf = vault.take::<[u8]>("csrf.key")?;
-/// assert!(!cookie.ct_eq(csrf.expose_secret()));
+/// assert!(!cookie.matches(csrf.expose_secret()));
 /// # Ok::<(), vault_lib::Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default)]
@@ -40,11 +41,11 @@ impl Kdf for HkdfSha256 {
 /// bytes.
 ///
 /// ```
-/// use vault_lib::{HkdfSha512, SecretBytes, Vault};
+/// use vault_lib::{HkdfSha512, Vault};
 ///
-/// let vault = Vault::new();
-/// vault.entry("master").private().insert(SecretBytes::from(vec![0x42u8; 64]))?;
-/// vault.derive("disk.key", &["master"], b"disk encryption v1", 64, &HkdfSha512)?;
+/// let vault = Vault::builder().kdf(HkdfSha512).build();
+/// vault.entry("master").private().insert(vec![0x42u8; 64])?;
+/// vault.derive("disk.key", "master", "disk encryption v1", 64)?;
 /// assert_eq!(vault.with("disk.key", |key: &[u8]| key.len())?, 64);
 /// # Ok::<(), vault_lib::Error>(())
 /// ```

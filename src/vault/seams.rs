@@ -21,7 +21,7 @@ use crate::secret::SecretBytes;
 /// use std::sync::atomic::{AtomicU64, Ordering};
 /// use std::sync::Arc;
 /// use std::time::Duration;
-/// use vault_lib::{Clock, Error, SecretString, Vault};
+/// use vault_lib::{Clock, Error, Vault};
 ///
 /// #[derive(Clone, Default)]
 /// struct TestClock(Arc<AtomicU64>);
@@ -33,7 +33,7 @@ use crate::secret::SecretBytes;
 ///
 /// let clock = TestClock::default();
 /// let vault = Vault::builder().clock(clock.clone()).build();
-/// vault.entry("otp").expires_in(Duration::from_secs(30)).insert(SecretString::from("123456"))?;
+/// vault.entry("otp").expires_in(Duration::from_secs(30)).insert("123456")?;
 /// assert!(vault.contains("otp"));
 ///
 /// clock.0.store(31, Ordering::SeqCst);
@@ -57,7 +57,8 @@ impl Clock for Monotonic {
 }
 
 /// A key derivation function, for [derived](crate::EntryBuilder::derive)
-/// entries.
+/// entries. A vault is given one with
+/// [`VaultBuilder::kdf`](crate::VaultBuilder::kdf).
 ///
 /// `vault-lib` has no cryptography of its own, so the derivation is
 /// yours to supply. Use a function made for the job: HKDF (RFC 5869)
@@ -82,7 +83,7 @@ impl Clock for Monotonic {
 ///     }
 /// }
 /// ```
-pub trait Kdf {
+pub trait Kdf: Send + Sync {
     /// Fill `out` with key material derived from `secret` for the
     /// purpose named by `label`.
     ///
@@ -117,7 +118,7 @@ impl std::error::Error for KdfError {}
 /// ```
 /// use std::collections::HashMap;
 /// use std::sync::Mutex;
-/// use vault_lib::{ExposeSecret, SecretBytes, SecretString, Store, StoreError, Vault};
+/// use vault_lib::{ExposeSecret, SecretBytes, Store, StoreError, Vault};
 ///
 /// // An in-memory store, to show the shape. A real one would encrypt.
 /// #[derive(Default)]
@@ -141,7 +142,7 @@ impl std::error::Error for KdfError {}
 /// }
 ///
 /// let vault = Vault::builder().store(MemoryStore::default()).build();
-/// vault.entry("api.token").saved().insert(SecretString::from("s3cr3t"))?;
+/// vault.entry("api.token").saved().insert("s3cr3t")?;
 ///
 /// // Later, or in another run: gone from memory, still in the store.
 /// vault.remove("api.token");
@@ -230,7 +231,7 @@ pub struct Event<'a> {
 /// ```
 /// use std::sync::atomic::{AtomicUsize, Ordering};
 /// use std::sync::Arc;
-/// use vault_lib::{Event, EventKind, SecretString, Vault};
+/// use vault_lib::{Event, EventKind, Vault};
 ///
 /// let failures = Arc::new(AtomicUsize::new(0));
 /// let seen = Arc::clone(&failures);
@@ -242,7 +243,7 @@ pub struct Event<'a> {
 ///     })
 ///     .build();
 ///
-/// vault.insert("api.token", SecretString::from("s3cr3t"))?;
+/// vault.insert("api.token", "s3cr3t")?;
 /// assert!(!vault.matches("api.token", "guess")?);
 /// assert_eq!(failures.load(Ordering::Relaxed), 1);
 /// # Ok::<(), vault_lib::Error>(())

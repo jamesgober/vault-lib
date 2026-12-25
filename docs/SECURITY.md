@@ -20,7 +20,7 @@ report, a worker process inherits credentials it never needed. `vault-lib` close
 | Logged or printed | `Debug` prints `[REDACTED]`. There is no `Display`. |
 | Serialized by accident | No `Serialize` unless the type opts in with `SerializableSecret`. |
 | Quoted in an error | `Deserialize` errors never include the value. |
-| Compared with `==` | There is no `PartialEq`. `ct_eq` has no data-dependent exit. |
+| Compared with `==` | There is no `PartialEq`. `matches` has no data-dependent exit. |
 | Left in freed memory | The value is wiped and its storage zeroed on drop, with writes the compiler cannot remove. |
 | Left behind by a move | The value is stored once and never moves. Moving a `Secret` moves a pointer. |
 | Left in a `String` or `Vec` you passed in | The source buffer is wiped, spare capacity included, before it is freed. |
@@ -61,7 +61,7 @@ The crate narrows the ways a secret leaks by accident. It does not make a compro
 
 ## Timing
 
-`ct_eq` looks at every byte of the candidate whatever the result, so the time it takes does not
+`matches` looks at every byte of the candidate whatever the result, so the time it takes does not
 say where two values first differ. It does not hide the length of the candidate, and it does not
 promise to hide the length of the secret. It is meant for tokens, keys and MAC tags.
 

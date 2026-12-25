@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use vault_lib::{Error, Event, ExposeSecret, Kdf, KdfError, SecretBytes, SecretString, Vault};
+use vault_lib::{Error, Event, ExposeSecret, Kdf, KdfError, Vault};
 
 /// Stands in for a real key derivation function so the example needs no
 /// other crate. Use HKDF (the `crypt-io` feature has it) or BLAKE3's
@@ -32,23 +32,24 @@ fn main() -> Result<(), Error> {
     // Print what happens. An event has a name and a kind, never a value.
     let vault = Vault::builder()
         .observer(|event: &Event<'_>| println!("  event: {:?} {}", event.kind, event.name))
+        .kdf(NotARealKdf)
         .build();
 
     // Lives until removed.
-    vault.insert("db.password", SecretString::from("hunter2"))?;
+    vault.insert("db.password", "hunter2")?;
 
     // Used once, and only within ten minutes.
     vault
         .entry("reset.code")
         .once()
         .expires_in(Duration::from_secs(600))
-        .insert(SecretString::from("481516"))?;
+        .insert("481516")?;
 
     // Never fetched: matched against and derived from only.
     vault
         .entry("master.key")
         .private()
-        .insert(SecretBytes::from(vec![0x42; 32]))?;
+        .insert(vec![0x42u8; 32])?;
 
     println!("read in place:");
     let length = vault.with("db.password", |password: &str| password.len())?;
@@ -74,20 +75,8 @@ fn main() -> Result<(), Error> {
     );
 
     println!("derive keys from it:");
-    vault.derive(
-        "cookie.key",
-        &["master.key"],
-        b"cookie signing v1",
-        32,
-        &NotARealKdf,
-    )?;
-    vault.derive(
-        "csrf.key",
-        &["master.key"],
-        b"csrf tokens v1",
-        32,
-        &NotARealKdf,
-    )?;
+    vault.derive("cookie.key", "master.key", "cookie signing v1", 32)?;
+    vault.derive("csrf.key", "master.key", "csrf tokens v1", 32)?;
     let differ = vault.with("cookie.key", |cookie: &[u8]| {
         vault.with("csrf.key", |csrf: &[u8]| cookie != csrf)
     })??;
@@ -95,7 +84,7 @@ fn main() -> Result<(), Error> {
 
     println!("a scoped entry:");
     {
-        let _scope = vault.scoped("request.token", SecretString::from("abc"))?;
+        let _scope = vault.scoped("request.token", "abc")?;
         println!("  inside the scope: {}", vault.contains("request.token"));
     }
     println!("  after the scope: {}", vault.contains("request.token"));

@@ -60,7 +60,7 @@ fn main() -> Result<(), Error> {
 
     // A password kept as ciphertext, and decrypted only while it is read.
     let password = SecretString::from("correct horse battery staple");
-    let stored = Encrypted::new(password.into_bytes(), NotARealCipher)?;
+    let stored = Encrypted::new(password, NotARealCipher)?;
     println!("encrypted:       {stored:?}, {} bytes", stored.len());
     let words = stored.with_str(|text| text.split(' ').count())?;
     println!("read in place:   {words} words");

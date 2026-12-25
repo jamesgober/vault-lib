@@ -11,6 +11,54 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
+The vault is shorter to use. Text and bytes go in as they are, the key derivation function is
+set once, and comparing has one name everywhere. Nothing about how secrets are stored or
+protected has changed.
+
+### Added
+
+- `IntoEntry`: what `Vault::insert`, `Vault::scoped` and their `EntryBuilder` forms accept. Text
+  (`&str`, `String`, `Box<str>`) and bytes (`Vec<u8>`, `Box<[u8]>`, `&[u8]`, `[u8; N]`,
+  `&[u8; N]`) go in directly; any other type goes in as a `Secret<T>`, as before.
+- `VaultBuilder::kdf`: the key derivation function a vault derives with. With the `crypt-io`
+  feature a vault uses HKDF-SHA256 unless it is given another.
+- `Sources`: the `from` argument of `derive` is one entry name or a list of names.
+- `Error::NoKdf` (`no_kdf`): `derive` on a vault that has no key derivation function.
+- `SecretBytes::from(SecretString)`, the same as `into_bytes`.
+- A runnable example on every builder option that lacked one.
+
+### Changed
+
+- `Vault::derive(name, from, label, len)` and `EntryBuilder::derive(from, label, len)` no longer
+  take the key derivation function; the vault has it. `from` is a name or a list of names, and
+  `label` is text or bytes.
+- `Secret::ct_eq` is now `Secret::matches`, the same word the vault uses. The free function
+  `ct_eq` is now `constant_time_eq`.
+- `Encrypted::new` takes `SecretBytes`, a `SecretString`, a `Vec<u8>` or a byte slice.
+- `Kdf` now requires `Send + Sync`, because the vault keeps it.
+
+### Migrating from 0.1
+
+| 0.1 | 0.2 |
+|---|---|
+| `vault.insert("k", SecretString::from("v"))` | `vault.insert("k", "v")` (the old form still works) |
+| `vault.insert("k", SecretBytes::from(bytes))` | `vault.insert("k", bytes)` (the old form still works) |
+| `vault.derive("k", &["m"], b"label", 32, &HkdfSha256)` | `vault.derive("k", "m", "label", 32)` |
+| `vault.derive("k", &["a", "b"], b"label", 32, &kdf)` | `Vault::builder().kdf(kdf).build()`, then `vault.derive("k", ["a", "b"], "label", 32)` |
+| `secret.ct_eq(candidate)` | `secret.matches(candidate)` |
+| `vault_lib::ct_eq(a, b)` | `vault_lib::constant_time_eq(a, b)` |
+| `Encrypted::new(text.into_bytes(), cipher)` | `Encrypted::new(text, cipher)` (the old form still works) |
+
+A vault with no `crypt-io` feature and no `kdf(...)` returns `Error::NoKdf` from `derive`. A
+type that implements `Kdf` must now be `Send + Sync`.
+
+### Notes
+
+- The benchmarks were run again for this release, one at a time; the numbers are in
+  `docs/PERFORMANCE.md`.
+
 ## [0.1.0] - 2026-12-20
 
 The first release: a type that holds one secret properly, two stronger containers for the
@@ -108,5 +156,6 @@ secrets that warrant them, and a vault of named secrets for many threads.
 - The vault compares tokens and keys. It does not check passwords: store a password hash and
   let the hashing function compare.
 
-[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/jamesgober/vault-lib/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/vault-lib/releases/tag/v0.1.0

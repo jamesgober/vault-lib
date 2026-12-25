@@ -18,13 +18,13 @@ use core::hint::black_box;
 ///
 /// ```
 /// let token = b"8f14e45fceea167a5a36dedd4bea2543";
-/// assert!(vault_lib::ct_eq(token, b"8f14e45fceea167a5a36dedd4bea2543"));
-/// assert!(!vault_lib::ct_eq(token, b"8f14e45fceea167a5a36dedd4bea2544"));
-/// assert!(!vault_lib::ct_eq(token, b"short"));
+/// assert!(vault_lib::constant_time_eq(token, b"8f14e45fceea167a5a36dedd4bea2543"));
+/// assert!(!vault_lib::constant_time_eq(token, b"8f14e45fceea167a5a36dedd4bea2544"));
+/// assert!(!vault_lib::constant_time_eq(token, b"short"));
 /// ```
 #[must_use]
 #[inline(never)]
-pub fn ct_eq(secret: &[u8], candidate: &[u8]) -> bool {
+pub fn constant_time_eq(secret: &[u8], candidate: &[u8]) -> bool {
     // With unequal lengths the candidate is compared with itself, so the
     // same amount of work is done either way.
     let same_len = secret.len() == candidate.len();
@@ -44,31 +44,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ct_eq_equal_inputs_true() {
-        assert!(ct_eq(b"", b""));
-        assert!(ct_eq(b"a", b"a"));
-        assert!(ct_eq(&[0xFF; 257], &[0xFF; 257]));
+    fn test_constant_time_eq_equal_inputs_true() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"a", b"a"));
+        assert!(constant_time_eq(&[0xFF; 257], &[0xFF; 257]));
     }
 
     #[test]
-    fn test_ct_eq_any_single_bit_flip_false() {
+    fn test_constant_time_eq_any_single_bit_flip_false() {
         let base = [0x5Au8; 48];
         for byte in 0..base.len() {
             for bit in 0..8 {
                 let mut other = base;
                 other[byte] ^= 1 << bit;
-                assert!(!ct_eq(&base, &other), "byte {byte} bit {bit}");
+                assert!(!constant_time_eq(&base, &other), "byte {byte} bit {bit}");
             }
         }
     }
 
     #[test]
-    fn test_ct_eq_different_lengths_false() {
-        assert!(!ct_eq(b"abc", b"abcd"));
-        assert!(!ct_eq(b"abcd", b"abc"));
-        assert!(!ct_eq(b"", b"a"));
-        assert!(!ct_eq(b"a", b""));
+    fn test_constant_time_eq_different_lengths_false() {
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"abcd", b"abc"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(!constant_time_eq(b"a", b""));
         // A prefix that matches must not count.
-        assert!(!ct_eq(b"abcdef", b"abc"));
+        assert!(!constant_time_eq(b"abcdef", b"abc"));
     }
 }

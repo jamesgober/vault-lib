@@ -26,7 +26,7 @@
   - [`SecretBytes::zeroed`](#secretbyteszeroed)
   - [Reading: `expose_secret`, `with`](#reading-expose_secret-with)
   - [Changing: `expose_secret_mut`, `with_mut`](#changing-expose_secret_mut-with_mut)
-  - [`ct_eq`](#ct_eq)
+  - [`matches`](#matches)
   - [`protection`](#protection)
   - [`into_string` and `into_bytes`](#into_string-and-into_bytes)
   - [Traits a secret has, and does not have](#traits-a-secret-has-and-does-not-have)
@@ -47,7 +47,7 @@
   - [Lifetimes](#lifetimes)
   - [Reading](#reading)
   - [Private entries](#private-entries)
-  - [`matches`](#matches)
+  - [`matches`](#matches-1)
   - [`derive`](#derive)
   - [Removing](#removing)
   - [`contains`, `len`, `is_empty`](#contains-len-is_empty)
@@ -66,9 +66,11 @@
   - [`Wipe`](#wipe)
   - [`CloneableSecret`](#cloneablesecret)
   - [`IntoSecret`](#intosecret)
+  - [`IntoEntry`](#intoentry)
+  - [`Sources`](#sources)
   - [`SerializableSecret`](#serializablesecret)
 - [Free functions](#free-functions)
-  - [`ct_eq`](#ct_eq-1)
+  - [`constant_time_eq`](#constant_time_eq)
   - [`wipe_bytes`](#wipe_bytes)
 - [`serde` feature](#serde-feature)
 - [`zeroize` feature](#zeroize-feature)
@@ -129,6 +131,7 @@ is wiped with `Wipe::wipe`, dropped, and its storage zeroed.
 | `Vec<T>` | `SecretSlice<T>` | Elements moved in; the buffer and its spare capacity are wiped. |
 | `Box<[T]>` | `SecretSlice<T>` | As for `Vec<T>`. |
 | `&[T]` where `T: Clone` | `SecretSlice<T>` | Elements cloned in. |
+| `SecretString` | `SecretBytes` | The same memory, read as bytes. No copy. |
 
 ```rust
 use vault_lib::{Secret, SecretBytes, SecretString};
@@ -249,10 +252,10 @@ pub fn with_mut<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R
 A `SecretString` or slice cannot change length: its storage is a fixed size, which is what keeps a
 growing buffer from leaving copies behind.
 
-### `ct_eq`
+### `matches`
 
 ```rust
-pub fn ct_eq(&self, candidate: impl AsRef<[u8]>) -> bool   // T: AsRef<[u8]>
+pub fn matches(&self, candidate: impl AsRef<[u8]>) -> bool   // T: AsRef<[u8]>
 ```
 
 Compares the secret's bytes with a candidate without stopping at the first difference. Available
@@ -262,8 +265,8 @@ for `SecretString`, `SecretBytes`, byte arrays and any `T: AsRef<[u8]>`.
 use vault_lib::SecretString;
 
 let token = SecretString::from("s3cr3t-token");
-assert!(token.ct_eq("s3cr3t-token"));
-assert!(!token.ct_eq("s3cr3t-tokeN"));
+assert!(token.matches("s3cr3t-token"));
+assert!(!token.matches("s3cr3t-tokeN"));
 ```
 
 For passwords, store a hash made by a password-hashing function and let that function check it.
@@ -514,11 +517,11 @@ impl Cipher for ChaCha {
 ### `Encrypted::new`
 
 ```rust
-pub fn new(secret: SecretBytes, cipher: C) -> Result<Encrypted<C>, Error>
+pub fn new(secret: impl Into<SecretBytes>, cipher: C) -> Result<Encrypted<C>, Error>
 ```
 
-Encrypts `secret` under `cipher` and wipes the original. For text, pass
-`SecretString::into_bytes()` and read it back with `with_str`.
+Encrypts `secret` under `cipher` and wipes the original. It takes `SecretBytes`, a
+`SecretString`, a `Vec<u8>` (its buffer is wiped) or a byte slice. Read text back with `with_str`.
 
 Errors: `Cipher` if `seal` failed.
 
@@ -543,7 +546,7 @@ use vault_lib::{Encrypted, SecretString};
 
 // `ChaCha` is the cipher from the section above.
 let password = SecretString::from("hunter2");
-let stored = Encrypted::new(password.into_bytes(), ChaCha(key))?;
+let stored = Encrypted::new(password, ChaCha(key))?;
 assert_eq!(stored.with_str(|text| text.len())?, 7);
 ```
 
@@ -573,10 +576,10 @@ The examples in this section use `?`; each one runs inside a function that retur
 `Result<(), vault_lib::Error>`.
 
 ```rust
-use vault_lib::{SecretString, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
-vault.insert("db.password", SecretString::from("hunter2"))?;
+vault.insert("db.password", "hunter2")?;
 
 let length = vault.with("db.password", |password: &str| password.len())?;
 assert_eq!(length, 7);
@@ -595,19 +598,22 @@ impl VaultBuilder {
     pub fn clock(self, clock: impl Clock + 'static) -> Self;
     pub fn observer(self, observer: impl Observer + 'static) -> Self;
     pub fn store(self, store: impl Store + 'static) -> Self;
+    pub fn kdf(self, kdf: impl Kdf + 'static) -> Self;
     pub fn strict(self, strict: bool) -> Self;
     pub fn build(self) -> Vault;
 }
 ```
 
 `Vault::new()` is a vault with the system's monotonic clock, no observer, no store and strict mode
-off. The builder changes any of those:
+off. It derives keys with HKDF-SHA256 when the `crypt-io` feature is on, and has no key derivation
+function otherwise. The builder changes any of those:
 
 | Setting | What it does |
 |---|---|
 | `clock` | The [`Clock`](#clock) timed entries are measured on. |
 | `observer` | The [`Observer`](#observer-event-and-eventkind) told about reads, expiries, failed matches and refused locks. |
 | `store` | The [`Store`](#store) that saved entries are written to. |
+| `kdf` | The [`Kdf`](#kdf-hkdfsha256-and-hkdfsha512) that [`derive`](#derive) uses. |
 | `strict(true)` | Refuse any secret whose memory is not locked in RAM. |
 
 ```rust
@@ -623,8 +629,8 @@ let vault = Vault::builder()
 
 ```rust
 impl Vault {
-    pub fn insert<T>(&self, name: &str, secret: Secret<T>) -> Result<(), Error>;
-    pub fn scoped<T>(&self, name: &str, secret: Secret<T>) -> Result<Scope, Error>;
+    pub fn insert(&self, name: &str, secret: impl IntoEntry) -> Result<(), Error>;
+    pub fn scoped(&self, name: &str, secret: impl IntoEntry) -> Result<Scope, Error>;
     pub fn entry<'a>(&'a self, name: &'a str) -> EntryBuilder<'a>;
 }
 
@@ -635,15 +641,27 @@ impl EntryBuilder<'_> {
     pub fn saved(self) -> Self;
     pub fn replace(self) -> Self;
 
-    pub fn insert<T>(self, secret: Secret<T>) -> Result<(), Error>;
-    pub fn scoped<T>(self, secret: Secret<T>) -> Result<Scope, Error>;
-    pub fn derive(self, from: &[&str], label: &[u8], len: usize, kdf: &dyn Kdf)
+    pub fn insert(self, secret: impl IntoEntry) -> Result<(), Error>;
+    pub fn scoped(self, secret: impl IntoEntry) -> Result<Scope, Error>;
+    pub fn derive(self, from: impl Sources, label: impl AsRef<[u8]>, len: usize)
         -> Result<(), Error>;
 }
 ```
 
-`T` is any type a `Secret` can hold that is also `Send + Sync + 'static`. A name is any text,
-and names are not secret: they appear in events and in `Debug` output.
+Text and bytes go in as they are, and anything else goes in as a `Secret`:
+
+| Pass | Read back as |
+|---|---|
+| `&str`, `String`, `Box<str>` | `str` |
+| `Vec<u8>`, `Box<[u8]>`, `&[u8]`, `[u8; N]`, `&[u8; N]` | `[u8]` |
+| `Secret<T>`, for any `T` that is `Send + Sync + 'static` | `T` |
+
+A `String`, `Vec` or box you pass has its buffer wiped once the value is in the vault. A value
+passed by reference is copied, and so is an array, which is `Copy`: the original is yours to deal
+with. To keep a fixed-size key as an array, pass `Secret::from([0u8; 32])` and read it as
+`[u8; 32]`.
+
+A name is any text, and names are not secret: they appear in events and in `Debug` output.
 
 `insert` adds a secret that lives until it is removed. `entry(name)` starts an entry with options
 and is finished with `insert`, `scoped` or `derive`. The options combine.
@@ -658,14 +676,14 @@ and is finished with `insert`, `scoped` or `derive`. The options combine.
 
 ```rust
 use std::time::Duration;
-use vault_lib::{SecretString, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
 vault
     .entry("session.token")
     .expires_in(Duration::from_secs(900))
     .private()
-    .insert(SecretString::from("7f3a9c"))?;
+    .insert("7f3a9c")?;
 assert!(vault.matches("session.token", "7f3a9c")?);
 ```
 
@@ -700,11 +718,11 @@ system time does not extend or shorten a lifetime.
 given a new entry in the meantime, which is left alone.
 
 ```rust
-use vault_lib::{SecretString, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
 {
-    let _scope = vault.scoped("request.token", SecretString::from("abc"))?;
+    let _scope = vault.scoped("request.token", "abc")?;
     assert!(vault.contains("request.token"));
 }
 assert!(!vault.contains("request.token"));
@@ -732,11 +750,11 @@ itself for anything else.
 | `handle` | A [`Handle`](#handle) for reading the same entry many times. |
 
 ```rust
-use vault_lib::{ExposeSecret, SecretBytes, SecretString, Vault};
+use vault_lib::{ExposeSecret, Vault};
 
 let vault = Vault::new();
-vault.insert("db.password", SecretString::from("hunter2"))?;
-vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+vault.insert("db.password", "hunter2")?;
+vault.insert("signing.key", vec![7u8; 32])?;
 
 let first = vault.with("db.password", |p: &str| p.as_bytes()[0])?;
 assert_eq!(first, b'h');
@@ -762,7 +780,7 @@ read.
 ### Private entries
 
 An entry made with `private()` can be used in two ways only: as the stored side of
-[`matches`](#matches), and as a source for [`derive`](#derive). `with`, `get`, `take` and `handle`
+[`matches`](#matches-1), and as a source for [`derive`](#derive). `with`, `get`, `take` and `handle`
 all return `Private`. There is no way to turn the flag off; to change a private entry, replace it.
 
 This is a rule of the API. It stops the master key from being fetched because fetching was the
@@ -781,10 +799,10 @@ the stored one out. Works on entries that hold text or bytes, private ones inclu
 of the stored value is not hidden.
 
 ```rust
-use vault_lib::{SecretString, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
-vault.entry("api.token").private().insert(SecretString::from("s3cr3t"))?;
+vault.entry("api.token").private().insert("s3cr3t")?;
 assert!(vault.matches("api.token", "s3cr3t")?);
 assert!(!vault.matches("api.token", "guess")?);
 ```
@@ -803,7 +821,7 @@ comparison; I do that in [`auth-gate`](https://crates.io/crates/auth-gate).
 
 ```rust
 impl Vault {
-    pub fn derive(&self, name: &str, from: &[&str], label: &[u8], len: usize, kdf: &dyn Kdf)
+    pub fn derive(&self, name: &str, from: impl Sources, label: impl AsRef<[u8]>, len: usize)
         -> Result<(), Error>;
 }
 ```
@@ -812,6 +830,8 @@ Derives `len` bytes of key from one or more entries and stores them under `name`
 `SecretBytes`. `Vault::derive` is shorthand for `entry(name).derive(...)`, which also takes the
 entry options, so a derived key can itself be private, timed or one-time.
 
+- `from` is the name of the entry to derive from, or a list of names: `"master"` or
+  `["site.key", "user.key"]`.
 - The sources must hold text or bytes. They may be private, which is the usual arrangement.
 - `label` says what the key is for. A different label gives an unrelated key.
 - With several sources, each is prefixed with its length as eight big-endian bytes before they
@@ -820,23 +840,25 @@ entry options, so a derived key can itself be private, timed or one-time.
 - The output is written straight into protected memory.
 - A one-time source is used up by the derivation.
 
-The derivation itself is done by the [`Kdf`](#kdf-hkdfsha256-and-hkdfsha512) you pass.
+The derivation itself is done by the vault's [`Kdf`](#kdf-hkdfsha256-and-hkdfsha512): HKDF-SHA256
+with the `crypt-io` feature, or the one given to `Vault::builder().kdf(...)`.
 
 ```rust
-use vault_lib::{HkdfSha256, SecretBytes, Vault};
+// With the `crypt-io` feature.
+use vault_lib::Vault;
 
 let vault = Vault::new();
-vault.entry("master").private().insert(SecretBytes::from(vec![0x42u8; 32]))?;
+vault.entry("master").private().insert(vec![0x42u8; 32])?;
 
-vault.derive("cookie.key", &["master"], b"cookie signing v1", 32, &HkdfSha256)?;
-vault.entry("csrf.key").private().derive(&["master"], b"csrf tokens v1", 32, &HkdfSha256)?;
+vault.derive("cookie.key", "master", "cookie signing v1", 32)?;
+vault.entry("csrf.key").private().derive("master", "csrf tokens v1", 32)?;
 
 assert_eq!(vault.with("cookie.key", |key: &[u8]| key.len())?, 32);
 ```
 
-Errors: `NotFound` if a source is missing or `from` is empty, `NotBytes` if a source is not text
-or bytes, `Kdf` if the function refuses (asking HKDF-SHA256 for more than 8,160 bytes, for
-example), and the errors of `insert`.
+Errors: `NoKdf` if the vault has no key derivation function, `NotFound` if a source is missing or
+`from` is empty, `NotBytes` if a source is not text or bytes, `Kdf` if the function refuses
+(asking HKDF-SHA256 for more than 8,160 bytes, for example), and the errors of `insert`.
 
 ### Removing
 
@@ -907,10 +929,10 @@ A handle follows one entry, not one name. Once that entry is removed, replaced o
 the handle returns `NotFound` (or `Expired` the first time); ask the vault for a new handle.
 
 ```rust
-use vault_lib::{SecretBytes, Vault};
+use vault_lib::Vault;
 
 let vault = Vault::new();
-vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+vault.insert("signing.key", vec![7u8; 32])?;
 
 let key = vault.handle::<[u8]>("signing.key")?;
 for _ in 0..3 {
@@ -978,7 +1000,7 @@ your own to test expiry without waiting, or on a platform with no monotonic cloc
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use vault_lib::{Clock, Error, SecretString, Vault};
+use vault_lib::{Clock, Error, Vault};
 
 #[derive(Clone, Default)]
 struct TestClock(Arc<AtomicU64>);
@@ -991,7 +1013,7 @@ impl Clock for TestClock {
 
 let clock = TestClock::default();
 let vault = Vault::builder().clock(clock.clone()).build();
-vault.entry("otp").expires_in(Duration::from_secs(30)).insert(SecretString::from("123456"))?;
+vault.entry("otp").expires_in(Duration::from_secs(30)).insert("123456")?;
 
 clock.0.store(31, Ordering::SeqCst);
 assert_eq!(vault.with("otp", |s: &str| s.len()), Err(Error::Expired));
@@ -1000,7 +1022,7 @@ assert_eq!(vault.with("otp", |s: &str| s.len()), Err(Error::Expired));
 ### `Kdf`, `HkdfSha256` and `HkdfSha512`
 
 ```rust
-pub trait Kdf {
+pub trait Kdf: Send + Sync {
     fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError>;
 }
 
@@ -1012,13 +1034,15 @@ pub struct HkdfSha512;
 ```
 
 The key derivation function behind [`derive`](#derive). `vault-lib` has no cryptography of its
-own, so the function is supplied from outside. It must fill all of `out` and give the same output
-for the same inputs.
+own, so the function is supplied from outside and given to the vault once, with
+`Vault::builder().kdf(...)`. It must fill all of `out` and give the same output for the same
+inputs.
 
 With the `crypt-io` feature, `HkdfSha256` and `HkdfSha512` are HKDF (RFC 5869) from the
 [`crypt-io`](https://crates.io/crates/crypt-io) crate, with the source entries as the input
 keying material, the label as the info and no salt. They give up to 8,160 and 16,320 bytes. HKDF
-with no salt is right when the input is already a strong key; do not derive from a password.
+with no salt is right when the input is already a strong key; do not derive from a password. A
+vault uses `HkdfSha256` unless it is given another: `Vault::builder().kdf(HkdfSha512).build()`.
 
 Without the feature, implement `Kdf` over the function you already use: HKDF with `secret` as
 the input keying material and `label` as the info, or BLAKE3's `derive_key` with `label` as the
@@ -1035,6 +1059,8 @@ impl Kdf for MyHkdf {
         Err(KdfError)
     }
 }
+
+let vault = vault_lib::Vault::builder().kdf(MyHkdf).build();
 ```
 
 ### `Store`
@@ -1058,7 +1084,7 @@ place to log it.
 ```rust
 use std::collections::HashMap;
 use std::sync::Mutex;
-use vault_lib::{ExposeSecret, SecretBytes, SecretString, Store, StoreError, Vault};
+use vault_lib::{ExposeSecret, SecretBytes, Store, StoreError, Vault};
 
 // An in-memory store, to show the shape. A real one would encrypt.
 #[derive(Default)]
@@ -1082,7 +1108,7 @@ impl Store for MemoryStore {
 }
 
 let vault = Vault::builder().store(MemoryStore::default()).build();
-vault.entry("api.token").saved().insert(SecretString::from("s3cr3t"))?;
+vault.entry("api.token").saved().insert("s3cr3t")?;
 
 vault.remove("api.token");          // gone from memory, still in the store
 vault.load("api.token")?;
@@ -1129,7 +1155,7 @@ caused the event, inside that vault call, so keep it short: bump a counter, push
 ```rust
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use vault_lib::{Event, EventKind, SecretString, Vault};
+use vault_lib::{Event, EventKind, Vault};
 
 let failures = Arc::new(AtomicUsize::new(0));
 let seen = Arc::clone(&failures);
@@ -1141,7 +1167,7 @@ let vault = Vault::builder()
     })
     .build();
 
-vault.insert("api.token", SecretString::from("s3cr3t"))?;
+vault.insert("api.token", "s3cr3t")?;
 assert!(!vault.matches("api.token", "guess")?);
 assert_eq!(failures.load(Ordering::Relaxed), 1);
 ```
@@ -1164,6 +1190,7 @@ pub enum Error {
     Kdf,
     Store,
     NoStore,
+    NoKdf,
     SealUnsupported,
     SealFailed,
     Cipher,
@@ -1185,6 +1212,7 @@ pub enum Error {
 | `Kdf` | The key derivation function failed | `kdf` |
 | `Store` | The secret store failed | `store` |
 | `NoStore` | `saved()`, `load` or `erase` on a vault with no store | `no_store` |
+| `NoKdf` | `derive` on a vault with no key derivation function | `no_kdf` |
 | `SealUnsupported` | `Sealed::new` on a platform or build that cannot take access away from memory | `seal_unsupported` |
 | `SealFailed` | The operating system refused to change the access of a sealed secret's pages | `seal_failed` |
 | `Cipher` | The cipher of an `Encrypted` failed, or the encrypted bytes no longer pass its check | `cipher` |
@@ -1257,6 +1285,29 @@ pub trait IntoSecret<T: ?Sized + Wipe>: /* sealed */ {}
 The values a `Secret<T>` can be made from: the bound on `Secret::strict`. It cannot be implemented
 outside the crate. Use it to write a function that accepts whatever `Secret::from` accepts.
 
+### `IntoEntry`
+
+```rust
+pub trait IntoEntry: /* sealed */ {
+    type Value: ?Sized + Wipe + Send + Sync + 'static;
+}
+```
+
+What a vault entry can be made from: the bound on `Vault::insert`, `Vault::scoped` and their
+`EntryBuilder` forms. `Value` is the type the entry is read back as. The table under
+[Adding entries](#adding-entries) lists what implements it. It cannot be implemented outside the
+crate.
+
+### `Sources`
+
+```rust
+pub trait Sources: /* sealed */ {}
+```
+
+The entries a key is derived from: the bound on `from` in [`derive`](#derive). Implemented for
+`&str` and `&String` (one name) and for `[&str; N]`, `&[&str; N]`, `&[&str]` and `&Vec<&str>`
+(several). It cannot be implemented outside the crate.
+
 ### `SerializableSecret`
 
 ```rust
@@ -1267,10 +1318,10 @@ Marks a type whose secrets may be serialized. Nothing implements it by default.
 
 ## Free functions
 
-### `ct_eq`
+### `constant_time_eq`
 
 ```rust
-pub fn ct_eq(secret: &[u8], candidate: &[u8]) -> bool
+pub fn constant_time_eq(secret: &[u8], candidate: &[u8]) -> bool
 ```
 
 Compares two byte strings without a data-dependent exit. Every byte of `candidate` is looked at

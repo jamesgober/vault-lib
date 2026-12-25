@@ -108,7 +108,7 @@ impl std::error::Error for CipherError {}
 /// that reaches the swap or page file, a partial dump.
 ///
 /// ```
-/// use vault_lib::{Cipher, CipherError, Encrypted, SecretBytes};
+/// use vault_lib::{Cipher, CipherError, Encrypted};
 ///
 /// // Stands in for a real cipher so the example needs no other crate.
 /// // It is not one: see `Cipher` for a real implementation.
@@ -138,7 +138,7 @@ impl std::error::Error for CipherError {}
 ///     }
 /// }
 ///
-/// let key = Encrypted::new(SecretBytes::from(vec![7u8; 32]), NotARealCipher)?;
+/// let key = Encrypted::new(vec![7u8; 32], NotARealCipher)?;
 /// let sum: u32 = key.with(|key| key.iter().map(|&b| u32::from(b)).sum())?;
 /// assert_eq!(sum, 7 * 32);
 /// # Ok::<(), vault_lib::Error>(())
@@ -167,14 +167,15 @@ impl Drop for Scrub<'_> {
 impl<C: Cipher> Encrypted<C> {
     /// Encrypt a secret under `cipher` and keep it that way.
     ///
-    /// The secret you pass is wiped. For text, pass
-    /// [`SecretString::into_bytes`](crate::Secret::into_bytes) and read
-    /// it with [`with_str`](Self::with_str).
+    /// Takes [`SecretBytes`], a [`SecretString`](crate::SecretString),
+    /// a `Vec<u8>` (its buffer is wiped) or a byte slice. Read text
+    /// back with [`with_str`](Self::with_str).
     ///
     /// # Errors
     ///
     /// [`Error::Cipher`] if the cipher failed.
-    pub fn new(secret: SecretBytes, cipher: C) -> Result<Self, Error> {
+    pub fn new(secret: impl Into<SecretBytes>, cipher: C) -> Result<Self, Error> {
+        let secret: SecretBytes = secret.into();
         let len = secret.expose_secret().len();
         let total = len.checked_add(cipher.overhead()).ok_or(Error::Cipher)?;
         let mut sealed = vec![0u8; total].into_boxed_slice();

@@ -22,9 +22,9 @@ pub use self::seams::{Clock, Event, EventKind, Kdf, KdfError, Observer, Store, S
 
 use self::gate::{Gate, Readers, Ticket};
 use self::seams::Monotonic;
-use crate::ct::ct_eq;
+use crate::ct::constant_time_eq;
 use crate::secret::{ExposeSecret, ExposeSecretMut, Secret, SecretBytes};
-use crate::wipe::Wipe;
+use crate::wipe::{wipe_bytes, Wipe};
 use crate::{Error, Protection};
 
 /// What an entry holds: a `Secret<T>` with its type erased.
@@ -92,6 +92,7 @@ struct Shared {
     clock: Box<dyn Clock>,
     observer: Option<Box<dyn Observer>>,
     store: Option<Box<dyn Store>>,
+    kdf: Option<Box<dyn Kdf>>,
     strict: bool,
 }
 
@@ -427,10 +428,10 @@ impl Drop for Shared {
 /// matched against and used to derive keys, and never fetched.
 ///
 /// ```
-/// use vault_lib::{SecretString, Vault};
+/// use vault_lib::Vault;
 ///
 /// let vault = Vault::new();
-/// vault.insert("db.password", SecretString::from("hunter2"))?;
+/// vault.insert("db.password", "hunter2")?;
 ///
 /// // Use it in place.
 /// let length = vault.with("db.password", |password: &str| password.len())?;
@@ -504,11 +505,16 @@ impl Vault {
             clock: None,
             observer: None,
             store: None,
+            kdf: None,
             strict: false,
         }
     }
 
     /// Add a secret that lives until it is removed.
+    ///
+    /// Text and bytes go in as they are; anything else goes in as a
+    /// [`Secret`]. [`IntoEntry`] lists what is accepted. A `String` or
+    /// `Vec<u8>` you pass has its buffer wiped.
     ///
     /// # Errors
     ///
@@ -517,18 +523,15 @@ impl Vault {
     /// [`Error::LockUnsupported`] if the secret's memory is not locked.
     ///
     /// ```
-    /// use vault_lib::{SecretBytes, SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
-    /// vault.insert("api.token", SecretString::from("s3cr3t"))?;
-    /// vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+    /// vault.insert("api.token", "s3cr3t")?;
+    /// vault.insert("signing.key", vec![7u8; 32])?;
     /// assert_eq!(vault.len(), 2);
     /// # Ok::<(), vault_lib::Error>(())
     /// ```
-    pub fn insert<T>(&self, name: &str, secret: Secret<T>) -> Result<(), Error>
-    where
-        T: ?Sized + Wipe + Send + Sync + 'static,
-    {
+    pub fn insert(&self, name: &str, secret: impl IntoEntry) -> Result<(), Error> {
         self.entry(name).insert(secret)
     }
 
@@ -537,14 +540,14 @@ impl Vault {
     ///
     /// ```
     /// use std::time::Duration;
-    /// use vault_lib::{SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
     /// vault
     ///     .entry("session.token")
     ///     .expires_in(Duration::from_secs(900))
     ///     .private()
-    ///     .insert(SecretString::from("7f3a9c"))?;
+    ///     .insert("7f3a9c")?;
     /// assert!(vault.matches("session.token", "7f3a9c")?);
     /// # Ok::<(), vault_lib::Error>(())
     /// ```
@@ -568,20 +571,17 @@ impl Vault {
     /// As for [`insert`](Self::insert).
     ///
     /// ```
-    /// use vault_lib::{SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
     /// {
-    ///     let _scope = vault.scoped("request.token", SecretString::from("abc"))?;
+    ///     let _scope = vault.scoped("request.token", "abc")?;
     ///     assert!(vault.contains("request.token"));
     /// }
     /// assert!(!vault.contains("request.token"));
     /// # Ok::<(), vault_lib::Error>(())
     /// ```
-    pub fn scoped<T>(&self, name: &str, secret: Secret<T>) -> Result<Scope, Error>
-    where
-        T: ?Sized + Wipe + Send + Sync + 'static,
-    {
+    pub fn scoped(&self, name: &str, secret: impl IntoEntry) -> Result<Scope, Error> {
         self.entry(name).scoped(secret)
     }
 
@@ -597,10 +597,10 @@ impl Vault {
     /// [`Error::WrongType`] if the entry holds another type.
     ///
     /// ```
-    /// use vault_lib::{SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
-    /// vault.insert("db.password", SecretString::from("hunter2"))?;
+    /// vault.insert("db.password", "hunter2")?;
     /// let first = vault.with("db.password", |p: &str| p.as_bytes()[0])?;
     /// assert_eq!(first, b'h');
     /// # Ok::<(), vault_lib::Error>(())
@@ -625,10 +625,10 @@ impl Vault {
     /// As for [`with`](Self::with).
     ///
     /// ```
-    /// use vault_lib::{ExposeSecret, SecretString, Vault};
+    /// use vault_lib::{ExposeSecret, Vault};
     ///
     /// let vault = Vault::new();
-    /// vault.insert("db.password", SecretString::from("hunter2"))?;
+    /// vault.insert("db.password", "hunter2")?;
     /// let password = vault.get::<str>("db.password")?;
     /// assert_eq!(password.expose_secret(), "hunter2");
     /// # Ok::<(), vault_lib::Error>(())
@@ -656,10 +656,10 @@ impl Vault {
     /// all the same, and wiped when that reader finishes.
     ///
     /// ```
-    /// use vault_lib::{ExposeSecret, SecretString, Vault};
+    /// use vault_lib::{ExposeSecret, Vault};
     ///
     /// let vault = Vault::new();
-    /// vault.entry("reset.code").once().insert(SecretString::from("481516"))?;
+    /// vault.entry("reset.code").once().insert("481516")?;
     /// let code = vault.take::<str>("reset.code")?;
     /// assert_eq!(code.expose_secret(), "481516");
     /// assert!(!vault.contains("reset.code"));
@@ -689,10 +689,10 @@ impl Vault {
     /// As for [`with`](Self::with).
     ///
     /// ```
-    /// use vault_lib::{SecretBytes, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
-    /// vault.insert("signing.key", SecretBytes::from(vec![7u8; 32]))?;
+    /// vault.insert("signing.key", vec![7u8; 32])?;
     /// let key = vault.handle::<[u8]>("signing.key")?;
     /// for _ in 0..3 {
     ///     let sum: u32 = key.with(|k| k.iter().map(|&b| u32::from(b)).sum())?;
@@ -730,10 +730,10 @@ impl Vault {
     /// if the entry is not text or bytes.
     ///
     /// ```
-    /// use vault_lib::{SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
-    /// vault.entry("api.token").private().insert(SecretString::from("s3cr3t"))?;
+    /// vault.entry("api.token").private().insert("s3cr3t")?;
     /// assert!(vault.matches("api.token", "s3cr3t")?);
     /// assert!(!vault.matches("api.token", "guess")?);
     /// # Ok::<(), vault_lib::Error>(())
@@ -743,7 +743,9 @@ impl Vault {
         let candidate = candidate.as_ref();
         shared.by_name(name, |entry, pin| {
             let view = entry.view.ok_or(Error::NotBytes)?;
-            let equal = shared.peek(entry, pin, |stored| ct_eq(view(stored), candidate))?;
+            let equal = shared.peek(entry, pin, |stored| {
+                constant_time_eq(view(stored), candidate)
+            })?;
             if !equal {
                 shared.emit(EventKind::MatchFailed, name);
                 return Ok(false);
@@ -759,23 +761,47 @@ impl Vault {
         })
     }
 
-    /// Derive a key from one or more entries and store it under `name`.
+    /// Derive a key of `len` bytes from another entry and store it
+    /// under `name`.
     ///
-    /// Shorthand for [`entry(name).derive(...)`](EntryBuilder::derive),
-    /// which also takes the entry options.
+    /// `from` is the name of the entry to derive from, or a list of
+    /// names. `label` says what the key is for. Shorthand for
+    /// [`entry(name).derive(...)`](EntryBuilder::derive), which also
+    /// takes the entry options and has the detail.
     ///
     /// # Errors
     ///
     /// As for [`EntryBuilder::derive`].
+    ///
+    /// ```
+    /// use vault_lib::{Kdf, KdfError, Vault};
+    ///
+    /// // Stands in for HKDF so the example needs no other crate.
+    /// struct NotARealKdf;
+    /// impl Kdf for NotARealKdf {
+    ///     fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError> {
+    ///         for (i, byte) in out.iter_mut().enumerate() {
+    ///             *byte = secret[i % secret.len()] ^ label[i % label.len()];
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::builder().kdf(NotARealKdf).build();
+    /// vault.entry("master.key").private().insert(vec![9u8; 32])?;
+    /// vault.derive("cookie.key", "master.key", "cookie signing v1", 32)?;
+    /// vault.derive("csrf.key", "master.key", "csrf tokens v1", 32)?;
+    /// assert_eq!(vault.with("cookie.key", |key: &[u8]| key.len())?, 32);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn derive(
         &self,
         name: &str,
-        from: &[&str],
-        label: &[u8],
+        from: impl Sources,
+        label: impl AsRef<[u8]>,
         len: usize,
-        kdf: &dyn Kdf,
     ) -> Result<(), Error> {
-        self.entry(name).derive(from, label, len, kdf)
+        self.entry(name).derive(from, label, len)
     }
 
     /// Remove an entry. `true` if it was there.
@@ -785,10 +811,10 @@ impl Vault {
     /// [`erase`](Self::erase).
     ///
     /// ```
-    /// use vault_lib::{SecretString, Vault};
+    /// use vault_lib::Vault;
     ///
     /// let vault = Vault::new();
-    /// vault.insert("api.token", SecretString::from("s3cr3t"))?;
+    /// vault.insert("api.token", "s3cr3t")?;
     /// assert!(vault.remove("api.token"));
     /// assert!(!vault.remove("api.token"));
     /// # Ok::<(), vault_lib::Error>(())
@@ -917,7 +943,20 @@ pub struct VaultBuilder {
     clock: Option<Box<dyn Clock>>,
     observer: Option<Box<dyn Observer>>,
     store: Option<Box<dyn Store>>,
+    kdf: Option<Box<dyn Kdf>>,
     strict: bool,
+}
+
+/// The key derivation function of a vault that was not given one.
+#[cfg(feature = "crypt-io")]
+fn default_kdf() -> Option<Box<dyn Kdf>> {
+    Some(Box::new(HkdfSha256))
+}
+
+/// The key derivation function of a vault that was not given one.
+#[cfg(not(feature = "crypt-io"))]
+fn default_kdf() -> Option<Box<dyn Kdf>> {
+    None
 }
 
 impl fmt::Debug for VaultBuilder {
@@ -931,6 +970,30 @@ impl fmt::Debug for VaultBuilder {
 impl VaultBuilder {
     /// The clock timed entries are measured on. The default is the
     /// system's monotonic clock.
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicU64, Ordering};
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    /// use vault_lib::{Clock, Vault};
+    ///
+    /// // A clock a test can move.
+    /// #[derive(Clone, Default)]
+    /// struct Hand(Arc<AtomicU64>);
+    /// impl Clock for Hand {
+    ///     fn now(&self) -> Duration {
+    ///         Duration::from_secs(self.0.load(Ordering::SeqCst))
+    ///     }
+    /// }
+    ///
+    /// let hand = Hand::default();
+    /// let vault = Vault::builder().clock(hand.clone()).build();
+    /// vault.entry("code").expires_in(Duration::from_secs(60)).insert("481516")?;
+    /// assert!(vault.contains("code"));
+    /// hand.0.store(61, Ordering::SeqCst);
+    /// assert!(!vault.contains("code"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn clock(mut self, clock: impl Clock + 'static) -> Self {
         self.clock = Some(Box::new(clock));
         self
@@ -938,6 +1001,26 @@ impl VaultBuilder {
 
     /// Who is told about reads, expiries, failed matches and refused
     /// locks. See [`Observer`].
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use std::sync::Arc;
+    /// use vault_lib::{Event, EventKind, Vault};
+    ///
+    /// let failed = Arc::new(AtomicUsize::new(0));
+    /// let count = Arc::clone(&failed);
+    /// let vault = Vault::builder()
+    ///     .observer(move |event: &Event<'_>| {
+    ///         if event.kind == EventKind::MatchFailed {
+    ///             count.fetch_add(1, Ordering::Relaxed);
+    ///         }
+    ///     })
+    ///     .build();
+    /// vault.insert("api.token", "s3cr3t")?;
+    /// assert!(!vault.matches("api.token", "guess")?);
+    /// assert_eq!(failed.load(Ordering::Relaxed), 1);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn observer(mut self, observer: impl Observer + 'static) -> Self {
         self.observer = Some(Box::new(observer));
         self
@@ -945,18 +1028,81 @@ impl VaultBuilder {
 
     /// Where [saved](EntryBuilder::saved) entries are written. See
     /// [`Store`].
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use std::sync::Mutex;
+    /// use vault_lib::{SecretBytes, Store, StoreError, Vault};
+    ///
+    /// // Stands in for a keychain or an encrypted file.
+    /// #[derive(Default)]
+    /// struct Memory(Mutex<HashMap<String, Vec<u8>>>);
+    /// impl Store for Memory {
+    ///     fn save(&self, name: &str, secret: &[u8]) -> Result<(), StoreError> {
+    ///         self.0.lock().map_err(|_| StoreError)?.insert(name.into(), secret.to_vec());
+    ///         Ok(())
+    ///     }
+    ///     fn load(&self, name: &str) -> Result<Option<SecretBytes>, StoreError> {
+    ///         let map = self.0.lock().map_err(|_| StoreError)?;
+    ///         Ok(map.get(name).map(|bytes| SecretBytes::from(bytes.as_slice())))
+    ///     }
+    ///     fn delete(&self, name: &str) -> Result<(), StoreError> {
+    ///         self.0.lock().map_err(|_| StoreError)?.remove(name);
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::builder().store(Memory::default()).build();
+    /// vault.entry("api.key").saved().insert(vec![7u8; 32])?;
+    /// vault.remove("api.key");
+    /// vault.load("api.key")?;
+    /// assert!(vault.contains("api.key"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn store(mut self, store: impl Store + 'static) -> Self {
         self.store = Some(Box::new(store));
+        self
+    }
+
+    /// The key derivation function [`derive`](Vault::derive) uses. See
+    /// [`Kdf`].
+    ///
+    /// With the `crypt-io` feature a vault uses HKDF-SHA256 unless it
+    /// is given another. Without that feature a vault has none until
+    /// this is called, and `derive` returns [`Error::NoKdf`].
+    ///
+    /// ```
+    /// use vault_lib::{Error, Kdf, KdfError, Vault};
+    ///
+    /// // Stands in for HKDF so the example needs no other crate.
+    /// struct NotARealKdf;
+    /// impl Kdf for NotARealKdf {
+    ///     fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError> {
+    ///         for (i, byte) in out.iter_mut().enumerate() {
+    ///             *byte = secret[i % secret.len()] ^ label[i % label.len()];
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::builder().kdf(NotARealKdf).build();
+    /// vault.entry("master.key").private().insert(vec![9u8; 32])?;
+    /// vault.derive("cookie.key", "master.key", "cookie signing v1", 32)?;
+    /// assert!(vault.contains("cookie.key"));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn kdf(mut self, kdf: impl Kdf + 'static) -> Self {
+        self.kdf = Some(Box::new(kdf));
         self
     }
 
     /// Refuse any secret whose memory is not locked in RAM.
     ///
     /// ```
-    /// use vault_lib::{Protection, SecretString, Vault};
+    /// use vault_lib::{Protection, Vault};
     ///
     /// let vault = Vault::builder().strict(true).build();
-    /// match vault.insert("api.token", SecretString::from("s3cr3t")) {
+    /// match vault.insert("api.token", "s3cr3t") {
     ///     Ok(()) => assert!(Protection::supported().locked),
     ///     Err(refused) => println!("not stored: {refused}"),
     /// }
@@ -967,6 +1113,11 @@ impl VaultBuilder {
     }
 
     /// Make the vault.
+    ///
+    /// ```
+    /// let vault = vault_lib::Vault::builder().strict(false).build();
+    /// assert!(vault.is_empty());
+    /// ```
     #[must_use]
     pub fn build(self) -> Vault {
         let shards = (0..SHARDS).map(|_| RwLock::new(Map::new())).collect();
@@ -977,6 +1128,7 @@ impl VaultBuilder {
                 clock: self.clock.unwrap_or_else(|| Box::<Monotonic>::default()),
                 observer: self.observer,
                 store: self.store,
+                kdf: self.kdf.or_else(default_kdf),
                 strict: self.strict,
             }),
         }
@@ -1003,10 +1155,10 @@ impl EntryBuilder<'_> {
     /// match removes it.
     ///
     /// ```
-    /// use vault_lib::{Error, SecretString, Vault};
+    /// use vault_lib::{Error, Vault};
     ///
     /// let vault = Vault::new();
-    /// vault.entry("reset.code").once().insert(SecretString::from("481516"))?;
+    /// vault.entry("reset.code").once().insert("481516")?;
     /// assert!(vault.matches("reset.code", "481516")?);
     /// assert_eq!(vault.matches("reset.code", "481516"), Err(Error::NotFound));
     /// # Ok::<(), vault_lib::Error>(())
@@ -1018,6 +1170,16 @@ impl EntryBuilder<'_> {
 
     /// The entry stops being usable after `ttl`, measured on the
     /// vault's monotonic clock.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use vault_lib::Vault;
+    ///
+    /// let vault = Vault::new();
+    /// vault.entry("session.token").expires_in(Duration::from_secs(900)).insert("7f3a9c")?;
+    /// assert!(vault.contains("session.token"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn expires_in(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
         self
@@ -1028,10 +1190,10 @@ impl EntryBuilder<'_> {
     /// [`derive`](Self::derive), and nothing else.
     ///
     /// ```
-    /// use vault_lib::{Error, SecretString, Vault};
+    /// use vault_lib::{Error, Vault};
     ///
     /// let vault = Vault::new();
-    /// vault.entry("master").private().insert(SecretString::from("root key"))?;
+    /// vault.entry("master").private().insert("root key")?;
     /// let fetched = vault.with("master", |s: &str| s.len());
     /// assert_eq!(fetched, Err(Error::Private));
     /// # Ok::<(), vault_lib::Error>(())
@@ -1047,6 +1209,17 @@ impl EntryBuilder<'_> {
     /// If the store fails, the entry is not added. With
     /// [`replace`](Self::replace), a failed save leaves the old entry
     /// as it was.
+    ///
+    /// ```
+    /// use vault_lib::{Error, Vault};
+    ///
+    /// // A vault with no store cannot save.
+    /// let vault = Vault::new();
+    /// let saved = vault.entry("api.key").saved().insert(vec![7u8; 32]);
+    /// assert_eq!(saved, Err(Error::NoStore));
+    /// ```
+    ///
+    /// [`VaultBuilder::store`] shows a vault with a store.
     pub fn saved(mut self) -> Self {
         self.saved = true;
         self
@@ -1054,6 +1227,16 @@ impl EntryBuilder<'_> {
 
     /// Replace an entry of the same name instead of failing. Readers of
     /// the old value finish with the old value.
+    ///
+    /// ```
+    /// use vault_lib::Vault;
+    ///
+    /// let vault = Vault::new();
+    /// vault.insert("api.token", "old")?;
+    /// vault.entry("api.token").replace().insert("new")?;
+    /// assert!(vault.matches("api.token", "new")?);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
     pub fn replace(mut self) -> Self {
         self.replace = true;
         self
@@ -1068,11 +1251,20 @@ impl EntryBuilder<'_> {
     /// [`Error::LockRefused`] or [`Error::LockUnsupported`] if the
     /// secret is not locked. For a [saved](Self::saved) entry,
     /// [`Error::NoStore`], [`Error::NotBytes`] or [`Error::Store`].
-    pub fn insert<T>(self, secret: Secret<T>) -> Result<(), Error>
-    where
-        T: ?Sized + Wipe + Send + Sync + 'static,
-    {
-        self.put(secret).map(|_| ())
+    ///
+    /// ```
+    /// use vault_lib::{Secret, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// // Text and bytes as they are.
+    /// vault.entry("reset.code").once().insert("481516")?;
+    /// // Any other type as a `Secret`.
+    /// vault.entry("pin").private().insert(Secret::from(4821u32))?;
+    /// assert_eq!(vault.len(), 2);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn insert(self, secret: impl IntoEntry) -> Result<(), Error> {
+        self.put(secret.into_secret()).map(|_| ())
     }
 
     /// Store the secret and remove it when the returned [`Scope`] is
@@ -1081,12 +1273,20 @@ impl EntryBuilder<'_> {
     /// # Errors
     ///
     /// As for [`insert`](Self::insert).
-    pub fn scoped<T>(self, secret: Secret<T>) -> Result<Scope, Error>
-    where
-        T: ?Sized + Wipe + Send + Sync + 'static,
-    {
+    ///
+    /// ```
+    /// use vault_lib::Vault;
+    ///
+    /// let vault = Vault::new();
+    /// let scope = vault.entry("request.token").private().scoped("abc")?;
+    /// assert!(vault.matches("request.token", "abc")?);
+    /// drop(scope);
+    /// assert!(!vault.contains("request.token"));
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn scoped(self, secret: impl IntoEntry) -> Result<Scope, Error> {
         let shared = Arc::clone(&self.vault.shared);
-        let entry = self.put(secret)?;
+        let entry = self.put(secret.into_secret())?;
         Ok(Scope { shared, entry })
     }
 
@@ -1100,17 +1300,23 @@ impl EntryBuilder<'_> {
     /// sources each one is prefixed with its length, so the same bytes
     /// split differently give a different key.
     ///
-    /// The derivation itself is done by `kdf`. Use HKDF or BLAKE3's
-    /// key derivation; see [`Kdf`].
+    /// `from` is one entry name, or a list of them:
+    /// `derive("master.key", ...)` or `derive(["site.key", "user.key"], ...)`.
+    ///
+    /// The derivation itself is done by the vault's [`Kdf`], set with
+    /// [`VaultBuilder::kdf`]. With the `crypt-io` feature that is
+    /// HKDF-SHA256 unless you choose another.
     ///
     /// # Errors
     ///
+    /// [`Error::NoKdf`] if the vault has no key derivation function,
     /// [`Error::NotFound`] if a source is missing (or `from` is empty),
     /// [`Error::NotBytes`] if one is not text or bytes, [`Error::Kdf`]
-    /// if `kdf` refuses, and the errors of [`insert`](Self::insert).
+    /// if the function refuses, and the errors of
+    /// [`insert`](Self::insert).
     ///
     /// ```
-    /// use vault_lib::{Kdf, KdfError, SecretBytes, Vault};
+    /// use vault_lib::{Kdf, KdfError, Vault};
     ///
     /// // Stands in for HKDF so the example needs no other crate.
     /// struct NotARealKdf;
@@ -1123,20 +1329,30 @@ impl EntryBuilder<'_> {
     ///     }
     /// }
     ///
-    /// let vault = Vault::new();
-    /// vault.entry("master").private().insert(SecretBytes::from(vec![9u8; 32]))?;
-    /// vault.derive("cookie.key", &["master"], b"cookie signing v1", 32, &NotARealKdf)?;
-    /// assert_eq!(vault.with("cookie.key", |k: &[u8]| k.len())?, 32);
+    /// let vault = Vault::builder().kdf(NotARealKdf).build();
+    /// vault.entry("master").private().insert(vec![9u8; 32])?;
+    /// // A derived key that is itself private and runs out in an hour.
+    /// vault
+    ///     .entry("cookie.key")
+    ///     .private()
+    ///     .expires_in(std::time::Duration::from_secs(3600))
+    ///     .derive("master", "cookie signing v1", 32)?;
+    /// assert!(vault.contains("cookie.key"));
     /// # Ok::<(), vault_lib::Error>(())
     /// ```
     pub fn derive(
         self,
-        from: &[&str],
-        label: &[u8],
+        from: impl Sources,
+        label: impl AsRef<[u8]>,
         len: usize,
-        kdf: &dyn Kdf,
     ) -> Result<(), Error> {
+        let label = label.as_ref();
+        from.names(|from| self.derive_from(from, label, len))
+    }
+
+    fn derive_from(self, from: &[&str], label: &[u8], len: usize) -> Result<(), Error> {
         let shared = &self.vault.shared;
+        let kdf = shared.kdf.as_deref().ok_or(Error::NoKdf)?;
         let mut key = SecretBytes::zeroed(len);
         let out = key.expose_secret_mut();
         let mut sources = Vec::with_capacity(from.len());
@@ -1270,6 +1486,184 @@ impl EntryBuilder<'_> {
             }
         }
         Ok(entry)
+    }
+}
+
+mod private {
+    /// Keeps [`IntoEntry`](super::IntoEntry) to this crate.
+    pub trait Entrant {}
+
+    /// Keeps [`Sources`](super::Sources) to this crate, and does its
+    /// work.
+    pub trait Names {
+        /// Run `f` on the names.
+        fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R;
+    }
+}
+
+/// What a vault entry can be made from: what [`Vault::insert`],
+/// [`Vault::scoped`] and their [`EntryBuilder`] forms accept.
+///
+/// | Pass | Read back as |
+/// |---|---|
+/// | `&str`, `String`, `Box<str>` | `str` |
+/// | `Vec<u8>`, `Box<[u8]>`, `&[u8]`, `[u8; N]`, `&[u8; N]` | `[u8]` |
+/// | [`Secret<T>`] | `T` |
+///
+/// Text and bytes are the common case and need no wrapper. A `String`,
+/// `Vec` or box you pass has its buffer wiped once the value has moved
+/// in. A value passed by reference is copied, and so is an array, which
+/// is `Copy`: the original is yours to deal with. For any other type,
+/// or to keep a fixed-size array as an array, pass a [`Secret`].
+///
+/// The trait cannot be implemented outside the crate.
+///
+/// ```
+/// use vault_lib::{Secret, Vault};
+///
+/// let vault = Vault::new();
+/// vault.insert("db.password", "hunter2")?;
+/// vault.insert("signing.key", [7u8; 32])?;
+/// vault.insert("pin", Secret::from(4821u32))?;
+///
+/// assert_eq!(vault.with("db.password", |p: &str| p.len())?, 7);
+/// assert_eq!(vault.with("signing.key", |k: &[u8]| k.len())?, 32);
+/// assert_eq!(vault.with("pin", |pin: &u32| *pin)?, 4821);
+/// # Ok::<(), vault_lib::Error>(())
+/// ```
+pub trait IntoEntry: private::Entrant {
+    /// The type the entry is read back as.
+    type Value: ?Sized + Wipe + Send + Sync + 'static;
+
+    /// Move the value into protected memory.
+    #[doc(hidden)]
+    fn into_secret(self) -> Secret<Self::Value>;
+}
+
+impl<T: ?Sized + Wipe + Send + Sync + 'static> private::Entrant for Secret<T> {}
+impl<T: ?Sized + Wipe + Send + Sync + 'static> IntoEntry for Secret<T> {
+    type Value = T;
+
+    fn into_secret(self) -> Secret<T> {
+        self
+    }
+}
+
+macro_rules! entry_from {
+    ($($from:ty => $value:ty),* $(,)?) => {$(
+        impl private::Entrant for $from {}
+        impl IntoEntry for $from {
+            type Value = $value;
+
+            fn into_secret(self) -> Secret<$value> {
+                Secret::from(self)
+            }
+        }
+    )*};
+}
+
+entry_from! {
+    &str => str,
+    String => str,
+    Box<str> => str,
+    Vec<u8> => [u8],
+    Box<[u8]> => [u8],
+    &[u8] => [u8],
+}
+
+impl<const N: usize> private::Entrant for &[u8; N] {}
+impl<const N: usize> IntoEntry for &[u8; N] {
+    type Value = [u8];
+
+    fn into_secret(self) -> SecretBytes {
+        Secret::from(self.as_slice())
+    }
+}
+
+impl<const N: usize> private::Entrant for [u8; N] {}
+impl<const N: usize> IntoEntry for [u8; N] {
+    type Value = [u8];
+
+    fn into_secret(mut self) -> SecretBytes {
+        let secret = Secret::from(self.as_slice());
+        // The array came by value, so this copy is ours to clear.
+        wipe_bytes(&mut self);
+        secret
+    }
+}
+
+/// The entries a key is derived from: one name, or a list of names.
+/// This is what [`Vault::derive`] and [`EntryBuilder::derive`] take as
+/// `from`.
+///
+/// The trait cannot be implemented outside the crate.
+///
+/// ```
+/// use vault_lib::{Kdf, KdfError, Vault};
+///
+/// // Stands in for HKDF so the example needs no other crate.
+/// struct NotARealKdf;
+/// impl Kdf for NotARealKdf {
+///     fn derive(&self, secret: &[u8], label: &[u8], out: &mut [u8]) -> Result<(), KdfError> {
+///         for (i, byte) in out.iter_mut().enumerate() {
+///             *byte = secret[i % secret.len()] ^ label[i % label.len()];
+///         }
+///         Ok(())
+///     }
+/// }
+///
+/// let vault = Vault::builder().kdf(NotARealKdf).build();
+/// vault.entry("site.key").private().insert(vec![1u8; 32])?;
+/// vault.entry("user.key").private().insert(vec![2u8; 32])?;
+///
+/// // From one entry.
+/// vault.derive("cookie.key", "site.key", "cookies v1", 32)?;
+/// // From two, joined so that each keeps its own length.
+/// vault.derive("session.key", ["site.key", "user.key"], "sessions v1", 32)?;
+/// assert_eq!(vault.len(), 4);
+/// # Ok::<(), vault_lib::Error>(())
+/// ```
+pub trait Sources: private::Names {}
+
+impl Sources for &str {}
+impl private::Names for &str {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(&[*self])
+    }
+}
+
+impl Sources for &String {}
+impl private::Names for &String {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(&[self.as_str()])
+    }
+}
+
+impl Sources for &Vec<&str> {}
+impl private::Names for &Vec<&str> {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(self.as_slice())
+    }
+}
+
+impl Sources for &[&str] {}
+impl private::Names for &[&str] {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(self)
+    }
+}
+
+impl<const N: usize> Sources for &[&str; N] {}
+impl<const N: usize> private::Names for &[&str; N] {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(self.as_slice())
+    }
+}
+
+impl<const N: usize> Sources for [&str; N] {}
+impl<const N: usize> private::Names for [&str; N] {
+    fn names<R>(&self, f: impl FnOnce(&[&str]) -> R) -> R {
+        f(self.as_slice())
     }
 }
 

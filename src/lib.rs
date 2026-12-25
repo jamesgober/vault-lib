@@ -24,7 +24,7 @@
 //! assert_eq!(first, 0x2A);
 //!
 //! // Compare tokens without a data-dependent exit.
-//! assert!(password.ct_eq("hunter2"));
+//! assert!(password.matches("hunter2"));
 //! ```
 //!
 //! # What a secret gets
@@ -95,16 +95,16 @@
 //! ```
 //! # #[cfg(feature = "std")] {
 //! use std::time::Duration;
-//! use vault_lib::{SecretBytes, SecretString, Vault};
+//! use vault_lib::Vault;
 //!
 //! let vault = Vault::new();
-//! vault.insert("db.password", SecretString::from("hunter2"))?;
+//! vault.insert("db.password", "hunter2")?;
 //! vault
 //!     .entry("reset.code")
 //!     .once()
 //!     .expires_in(Duration::from_secs(600))
-//!     .insert(SecretString::from("481516"))?;
-//! vault.entry("master.key").private().insert(SecretBytes::from(vec![0x42; 32]))?;
+//!     .insert("481516")?;
+//! vault.entry("master.key").private().insert(vec![0x42u8; 32])?;
 //!
 //! // Use a secret in place.
 //! let length = vault.with("db.password", |password: &str| password.len())?;
@@ -192,7 +192,7 @@ mod serde_impl;
 #[cfg(feature = "zeroize")]
 mod zeroize_impl;
 
-pub use crate::ct::ct_eq;
+pub use crate::ct::constant_time_eq;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use crate::encrypted::{Cipher, CipherError, Encrypted};
@@ -211,8 +211,8 @@ pub use crate::serde_impl::SerializableSecret;
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use crate::vault::{
-    Clock, EntryBuilder, Event, EventKind, Guard, Handle, Kdf, KdfError, Observer, Scope, Store,
-    StoreError, Vault, VaultBuilder,
+    Clock, EntryBuilder, Event, EventKind, Guard, Handle, IntoEntry, Kdf, KdfError, Observer,
+    Scope, Sources, Store, StoreError, Vault, VaultBuilder,
 };
 #[cfg(feature = "crypt-io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "crypt-io")))]

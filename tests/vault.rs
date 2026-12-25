@@ -123,6 +123,7 @@ fn watched() -> (Vault, Seen, TestClock) {
     let clock = TestClock::default();
     let vault = Vault::builder()
         .clock(clock.clone())
+        .kdf(Mix)
         .observer(move |event: &Event<'_>| {
             sink.lock()
                 .unwrap()
@@ -130,6 +131,11 @@ fn watched() -> (Vault, Seen, TestClock) {
         })
         .build();
     (vault, seen, clock)
+}
+
+/// A vault that derives with [`Mix`].
+fn deriving() -> Vault {
+    Vault::builder().kdf(Mix).build()
 }
 
 fn text(value: &str) -> SecretString {
@@ -499,7 +505,7 @@ fn test_matches_text_and_bytes_and_refuses_other_types() {
 
 #[test]
 fn test_derive_depends_on_source_and_label() {
-    let vault = Vault::new();
+    let vault = deriving();
     vault
         .entry("master")
         .private()
@@ -510,12 +516,11 @@ fn test_derive_depends_on_source_and_label() {
         .private()
         .insert(SecretBytes::from(vec![8u8; 32]))
         .unwrap();
-    vault.derive("k1", &["master"], b"one", 32, &Mix).unwrap();
-    vault
-        .derive("k1-again", &["master"], b"one", 32, &Mix)
-        .unwrap();
-    vault.derive("k2", &["master"], b"two", 32, &Mix).unwrap();
-    vault.derive("k3", &["other"], b"one", 32, &Mix).unwrap();
+    vault.derive("k1", "master", "one", 32).unwrap();
+    // A list of one name is the same as the name.
+    vault.derive("k1-again", ["master"], b"one", 32).unwrap();
+    vault.derive("k2", "master", "two", 32).unwrap();
+    vault.derive("k3", "other", "one", 32).unwrap();
     let read = |name: &str| vault.with(name, |k: &[u8]| k.to_vec()).unwrap();
     assert_eq!(read("k1").len(), 32);
     assert_eq!(read("k1"), read("k1-again"));
@@ -526,125 +531,115 @@ fn test_derive_depends_on_source_and_label() {
 
 #[test]
 fn test_derive_from_several_sources_keeps_them_apart() {
-    let vault = Vault::new();
+    let vault = deriving();
     vault.insert("ab", text("ab")).unwrap();
     vault.insert("c", text("c")).unwrap();
     vault.insert("a", text("a")).unwrap();
     vault.insert("bc", text("bc")).unwrap();
-    vault.derive("left", &["ab", "c"], b"l", 16, &Mix).unwrap();
-    vault.derive("right", &["a", "bc"], b"l", 16, &Mix).unwrap();
-    vault
-        .derive("swapped", &["c", "ab"], b"l", 16, &Mix)
-        .unwrap();
+    // A borrowed list is taken as well as an owned one.
+    let names = ["ab", "c"];
+    #[allow(clippy::needless_borrows_for_generic_args)]
+    vault.derive("left", &names, "l", 16).unwrap();
+    assert_eq!(names.len(), 2);
+    vault.derive("right", ["a", "bc"], "l", 16).unwrap();
+    // Names held as a `String` and a `Vec` are taken too.
+    let owned = String::from("a");
+    vault.derive("from-string", &owned, "l", 16).unwrap();
+    let listed = vec!["a", "bc"];
+    vault.derive("from-vec", &listed, "l", 16).unwrap();
+    let same = |a: &str, b: &str| {
+        vault.with(a, |x: &[u8]| x.to_vec()).unwrap()
+            == vault.with(b, |x: &[u8]| x.to_vec()).unwrap()
+    };
+    assert!(same("right", "from-vec"));
+    assert!(!same("right", "from-string"));
+    let swapped: &[&str] = &["c", "ab"];
+    vault.derive("swapped", swapped, "l", 16).unwrap();
     let read = |name: &str| vault.with(name, |k: &[u8]| k.to_vec()).unwrap();
     assert_ne!(read("left"), read("right"));
     assert_ne!(read("left"), read("swapped"));
 
     // The joined input is each source behind its length, eight bytes
     // big-endian.
-    struct Capture(Mutex<Vec<u8>>);
+    struct Capture(Arc<Mutex<Vec<u8>>>);
     impl Kdf for Capture {
         fn derive(&self, secret: &[u8], _: &[u8], _: &mut [u8]) -> Result<(), KdfError> {
             *self.0.lock().unwrap() = secret.to_vec();
             Ok(())
         }
     }
-    let capture = Capture(Mutex::default());
-    vault
-        .derive("seen", &["ab", "c"], b"l", 4, &capture)
-        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let vault = Vault::builder().kdf(Capture(Arc::clone(&seen))).build();
+    vault.insert("ab", "ab").unwrap();
+    vault.insert("c", "c").unwrap();
+    vault.derive("seen", ["ab", "c"], "l", 4).unwrap();
     let mut expected = Vec::new();
     expected.extend_from_slice(&2u64.to_be_bytes());
     expected.extend_from_slice(b"ab");
     expected.extend_from_slice(&1u64.to_be_bytes());
     expected.extend_from_slice(b"c");
-    assert_eq!(*capture.0.lock().unwrap(), expected);
+    assert_eq!(*seen.lock().unwrap(), expected);
 }
 
 #[test]
 fn test_derive_errors() {
-    let vault = Vault::new();
+    let vault = deriving();
     vault.insert("m", text("master")).unwrap();
     vault.insert("n", Secret::<u64>::from(1)).unwrap();
-    assert_eq!(vault.derive("k", &[], b"l", 8, &Mix), Err(Error::NotFound));
+    let none: &[&str] = &[];
+    assert_eq!(vault.derive("k", none, "l", 8), Err(Error::NotFound));
+    assert_eq!(vault.derive("k", "nope", "l", 8), Err(Error::NotFound));
     assert_eq!(
-        vault.derive("k", &["nope"], b"l", 8, &Mix),
+        vault.derive("k", ["m", "nope"], "l", 8),
         Err(Error::NotFound)
     );
-    assert_eq!(
-        vault.derive("k", &["m", "nope"], b"l", 8, &Mix),
-        Err(Error::NotFound)
-    );
-    assert_eq!(
-        vault.derive("k", &["n"], b"l", 8, &Mix),
-        Err(Error::NotBytes)
-    );
-    assert_eq!(
-        vault.derive("k", &["m"], b"l", 8, &Refuses),
-        Err(Error::Kdf)
-    );
-    assert_eq!(
-        vault.derive("k", &["m", "m"], b"l", 8, &Refuses),
-        Err(Error::Kdf)
-    );
-    assert_eq!(
-        vault.derive("m", &["m"], b"l", 8, &Mix),
-        Err(Error::AlreadyExists)
-    );
+    assert_eq!(vault.derive("k", "n", "l", 8), Err(Error::NotBytes));
+    assert_eq!(vault.derive("m", "m", "l", 8), Err(Error::AlreadyExists));
     assert!(!vault.contains("k"));
-    vault.derive("empty", &["m"], b"l", 0, &Mix).unwrap();
+    vault.derive("empty", "m", "l", 0).unwrap();
     assert_eq!(vault.with("empty", |k: &[u8]| k.len()), Ok(0));
+
+    let refusing = Vault::builder().kdf(Refuses).build();
+    refusing.insert("m", "master").unwrap();
+    assert_eq!(refusing.derive("k", "m", "l", 8), Err(Error::Kdf));
+    assert_eq!(refusing.derive("k", ["m", "m"], "l", 8), Err(Error::Kdf));
+    assert!(!refusing.contains("k"));
 }
 
 #[test]
 fn test_derived_entry_takes_the_entry_options() {
     let (vault, _, clock) = watched();
     vault.entry("m").private().insert(text("master")).unwrap();
-    vault
-        .entry("p")
-        .private()
-        .derive(&["m"], b"l", 8, &Mix)
-        .unwrap();
+    vault.entry("p").private().derive("m", "l", 8).unwrap();
     assert_eq!(vault.with("p", |k: &[u8]| k.len()), Err(Error::Private));
-    vault
-        .entry("o")
-        .once()
-        .derive(&["m"], b"l", 8, &Mix)
-        .unwrap();
+    vault.entry("o").once().derive("m", "l", 8).unwrap();
     assert_eq!(vault.with("o", |k: &[u8]| k.len()), Ok(8));
     assert_eq!(vault.with("o", |k: &[u8]| k.len()), Err(Error::NotFound));
     vault
         .entry("t")
         .expires_in(Duration::from_secs(1))
-        .derive(&["m"], b"l", 8, &Mix)
+        .derive("m", "l", 8)
         .unwrap();
     clock.advance(1);
     assert_eq!(vault.with("t", |k: &[u8]| k.len()), Err(Error::Expired));
-    vault.derive("r", &["m"], b"one", 8, &Mix).unwrap();
+    vault.derive("r", "m", "one", 8).unwrap();
     let before = vault.with("r", |k: &[u8]| k.to_vec()).unwrap();
-    vault
-        .entry("r")
-        .replace()
-        .derive(&["m"], b"two", 8, &Mix)
-        .unwrap();
+    vault.entry("r").replace().derive("m", "two", 8).unwrap();
     assert_ne!(vault.with("r", |k: &[u8]| k.to_vec()).unwrap(), before);
 }
 
 #[test]
 fn test_derive_uses_up_a_one_time_source() {
-    let vault = Vault::new();
+    let vault = deriving();
     vault
         .entry("seed")
         .once()
         .private()
         .insert(text("seed"))
         .unwrap();
-    vault.derive("k", &["seed"], b"l", 8, &Mix).unwrap();
+    vault.derive("k", "seed", "l", 8).unwrap();
     assert!(!vault.contains("seed"));
-    assert_eq!(
-        vault.derive("k2", &["seed"], b"l", 8, &Mix),
-        Err(Error::NotFound)
-    );
+    assert_eq!(vault.derive("k2", "seed", "l", 8), Err(Error::NotFound));
 }
 
 #[test]
@@ -804,6 +799,60 @@ fn test_names_can_be_any_text() {
     assert_eq!(vault.len(), 5);
 }
 
+#[cfg(not(feature = "crypt-io"))]
+#[test]
+fn test_derive_without_a_kdf_says_so() {
+    let vault = Vault::new();
+    vault.insert("m", "master").unwrap();
+    assert_eq!(vault.derive("k", "m", "l", 8), Err(Error::NoKdf));
+    assert_eq!(
+        vault.entry("k").private().derive(["m", "m"], "l", 8),
+        Err(Error::NoKdf)
+    );
+    assert!(!vault.contains("k"));
+}
+
+#[test]
+fn test_insert_takes_text_and_bytes_as_they_are() {
+    let vault = Vault::new();
+    vault.insert("str", "alpha").unwrap();
+    vault.insert("string", String::from("beta")).unwrap();
+    vault
+        .insert("boxed-str", Box::<str>::from("gamma"))
+        .unwrap();
+    vault.insert("vec", vec![1u8, 2, 3]).unwrap();
+    vault
+        .insert("boxed", vec![4u8, 5].into_boxed_slice())
+        .unwrap();
+    vault.insert("slice", &[6u8, 7, 8, 9][..]).unwrap();
+    vault.insert("array", [10u8; 5]).unwrap();
+    vault.insert("array-ref", b"sixsix").unwrap();
+    vault.insert("secret", Secret::from(7u32)).unwrap();
+
+    let text = |name: &str| vault.with(name, |s: &str| s.to_owned()).unwrap();
+    assert_eq!(text("str"), "alpha");
+    assert_eq!(text("string"), "beta");
+    assert_eq!(text("boxed-str"), "gamma");
+    let bytes = |name: &str| vault.with(name, |b: &[u8]| b.to_vec()).unwrap();
+    assert_eq!(bytes("vec"), [1, 2, 3]);
+    assert_eq!(bytes("boxed"), [4, 5]);
+    assert_eq!(bytes("slice"), [6, 7, 8, 9]);
+    assert_eq!(bytes("array"), [10; 5]);
+    assert_eq!(bytes("array-ref"), b"sixsix");
+    assert_eq!(vault.with("secret", |n: &u32| *n), Ok(7));
+
+    // The entry options and the scoped form take the same things.
+    vault.entry("once").once().insert("code").unwrap();
+    assert_eq!(vault.matches("once", "code"), Ok(true));
+    assert!(!vault.contains("once"));
+    let scope = vault.scoped("scoped", [1u8; 4]).unwrap();
+    assert_eq!(vault.with("scoped", |b: &[u8]| b.len()), Ok(4));
+    drop(scope);
+    assert!(!vault.contains("scoped"));
+    let scope = vault.entry("scoped").private().scoped("token").unwrap();
+    assert_eq!(scope.name(), "scoped");
+}
+
 /// RFC 5869, appendix A.3: SHA-256 with no salt and no info.
 #[cfg(feature = "crypt-io")]
 #[test]
@@ -814,9 +863,8 @@ fn test_hkdf_sha256_matches_rfc_5869() {
         .private()
         .insert(SecretBytes::from(vec![0x0bu8; 22]))
         .unwrap();
-    vault
-        .derive("okm", &["ikm"], b"", 42, &vault_lib::HkdfSha256)
-        .unwrap();
+    // HKDF-SHA256 is the vault's own with the `crypt-io` feature.
+    vault.derive("okm", "ikm", "", 42).unwrap();
     let expected: [u8; 42] = [
         0x8d, 0xa4, 0xe7, 0x75, 0xa5, 0x63, 0xc1, 0x8f, 0x71, 0x5f, 0x80, 0x2a, 0x06, 0x3c, 0x5a,
         0x31, 0xb8, 0xa1, 0x1f, 0x5c, 0x5e, 0xe1, 0x87, 0x9e, 0xc3, 0x45, 0x4e, 0x5f, 0x3c, 0x73,
@@ -835,16 +883,14 @@ fn test_hkdf_refuses_more_than_it_can_give() {
     vault
         .insert("ikm", SecretBytes::from(vec![7u8; 32]))
         .unwrap();
-    let too_long = vault.derive("k", &["ikm"], b"l", 255 * 32 + 1, &vault_lib::HkdfSha256);
+    let too_long = vault.derive("k", "ikm", "l", 255 * 32 + 1);
     assert_eq!(too_long, Err(Error::Kdf));
-    vault
-        .derive("k256", &["ikm"], b"l", 255 * 32, &vault_lib::HkdfSha256)
-        .unwrap();
-    vault
-        .derive("k512", &["ikm"], b"l", 64, &vault_lib::HkdfSha512)
-        .unwrap();
+    vault.derive("k256", "ikm", "l", 255 * 32).unwrap();
+    let wide = Vault::builder().kdf(vault_lib::HkdfSha512).build();
+    wide.insert("ikm", vec![7u8; 32]).unwrap();
+    wide.derive("k512", "ikm", "l", 64).unwrap();
     let short = vault.with("k256", |k: &[u8]| k[..32].to_vec()).unwrap();
-    let wide = vault.with("k512", |k: &[u8]| k[..32].to_vec()).unwrap();
+    let wide = wide.with("k512", |k: &[u8]| k[..32].to_vec()).unwrap();
     assert_ne!(short, wide);
 }
 

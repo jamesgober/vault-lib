@@ -7,7 +7,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::str::FromStr;
 
-use crate::ct::ct_eq;
+use crate::ct::constant_time_eq;
 use crate::mem::{How, SecureBox};
 use crate::wipe::Wipe;
 use crate::{Error, Protection};
@@ -44,7 +44,7 @@ use crate::{Error, Protection};
 /// assert_eq!(format!("{password:?}"), "[REDACTED]");
 /// assert_eq!(password.expose_secret(), "hunter2");
 /// assert_eq!(key.expose_secret()[0], 0x2A);
-/// assert!(token.ct_eq([1, 2, 3, 4]));
+/// assert!(token.matches([1, 2, 3, 4]));
 /// ```
 ///
 /// `From` takes the value itself, a `Box` of it, a `String` or `&str`
@@ -104,7 +104,7 @@ pub type SecretSlice<T> = Secret<[T]>;
 /// // Fill a key in place, so it never exists anywhere else.
 /// let mut key = SecretBytes::zeroed(32);
 /// key.expose_secret_mut().fill(0x11);
-/// assert!(key.ct_eq([0x11; 32]));
+/// assert!(key.matches([0x11; 32]));
 /// ```
 pub type SecretBytes = Secret<[u8]>;
 
@@ -331,6 +331,21 @@ impl<T: Wipe + Clone> From<&[T]> for Secret<[T]> {
     }
 }
 
+/// Text is bytes: the same as [`into_bytes`](Secret::into_bytes), with
+/// no copy made.
+///
+/// ```
+/// use vault_lib::{ExposeSecret, SecretBytes, SecretString};
+///
+/// let raw = SecretBytes::from(SecretString::from("hunter2"));
+/// assert_eq!(raw.expose_secret(), b"hunter2");
+/// ```
+impl From<Secret<str>> for Secret<[u8]> {
+    fn from(value: Secret<str>) -> Self {
+        value.into_bytes()
+    }
+}
+
 /// A non-strict request has no failure path below it; allocation failure
 /// aborts as it does for `Box`.
 #[cold]
@@ -498,18 +513,18 @@ impl<T: ?Sized + Wipe + AsRef<[u8]>> Secret<T> {
     /// one you hold. `Secret` has no `==` on purpose: an ordinary
     /// comparison stops at the first byte that differs, and the time it
     /// takes tells an attacker how much of a guess was right. See
-    /// [`ct_eq`](crate::ct_eq) for what is and is not hidden.
+    /// [`constant_time_eq`](crate::constant_time_eq) for what is and is not hidden.
     ///
     /// ```
     /// use vault_lib::SecretString;
     ///
     /// let token = SecretString::from("s3cr3t-token");
-    /// assert!(token.ct_eq("s3cr3t-token"));
-    /// assert!(!token.ct_eq("s3cr3t-tokeN"));
+    /// assert!(token.matches("s3cr3t-token"));
+    /// assert!(!token.matches("s3cr3t-tokeN"));
     /// ```
     #[must_use]
-    pub fn ct_eq(&self, candidate: impl AsRef<[u8]>) -> bool {
-        ct_eq(self.inner.get().as_ref(), candidate.as_ref())
+    pub fn matches(&self, candidate: impl AsRef<[u8]>) -> bool {
+        constant_time_eq(self.inner.get().as_ref(), candidate.as_ref())
     }
 }
 
@@ -747,16 +762,16 @@ mod tests {
     }
 
     #[test]
-    fn test_secret_ct_eq_matches_only_equal_bytes() {
+    fn test_secret_matches_only_equal_bytes() {
         let token = SecretString::from("token-123");
-        assert!(token.ct_eq("token-123"));
-        assert!(token.ct_eq(b"token-123"));
-        assert!(!token.ct_eq("token-124"));
-        assert!(!token.ct_eq("token-12"));
-        assert!(!token.ct_eq(""));
+        assert!(token.matches("token-123"));
+        assert!(token.matches(b"token-123"));
+        assert!(!token.matches("token-124"));
+        assert!(!token.matches("token-12"));
+        assert!(!token.matches(""));
         let key = Secret::from([5u8; 16]);
-        assert!(key.ct_eq([5u8; 16]));
-        assert!(!key.ct_eq([5u8; 15]));
+        assert!(key.matches([5u8; 16]));
+        assert!(!key.matches([5u8; 15]));
     }
 
     #[test]
@@ -823,7 +838,7 @@ mod tests {
         let unit = Secret::from(());
         assert_eq!(unit.expose_secret(), &());
         let empty = SecretString::from("");
-        assert!(empty.ct_eq(""));
+        assert!(empty.matches(""));
         assert_eq!(Secret::strict(()).is_ok(), Protection::supported().locked);
         if let Ok(strict) = SecretString::strict("") {
             assert!(strict.protection().locked);

@@ -120,11 +120,11 @@ fn compare(c: &mut Criterion) {
     group.bench_function("plain_eq_equal", |b| {
         b.iter(|| black_box(ours.expose_secret()) == black_box(&same))
     });
-    group.bench_function("vault_lib_ct_eq_equal", |b| {
-        b.iter(|| ours.ct_eq(black_box(same)))
+    group.bench_function("vault_lib_matches_equal", |b| {
+        b.iter(|| ours.matches(black_box(same)))
     });
-    group.bench_function("vault_lib_ct_eq_first_byte_differs", |b| {
-        b.iter(|| ours.ct_eq(black_box(differs_first)))
+    group.bench_function("vault_lib_matches_first_byte_differs", |b| {
+        b.iter(|| ours.matches(black_box(differs_first)))
     });
     group.finish();
 }
