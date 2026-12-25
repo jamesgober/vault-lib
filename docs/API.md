@@ -72,6 +72,7 @@
 - [Traits](#traits)
   - [`ExposeSecret` and `ExposeSecretMut`](#exposesecret-and-exposesecretmut)
   - [`Wipe`](#wipe)
+  - [`impl_wipe!`](#impl_wipe)
   - [`CloneableSecret`](#cloneablesecret)
   - [`IntoSecret`](#intosecret)
   - [`IntoEntry`](#intoentry)
@@ -1587,26 +1588,88 @@ use and to drop.
 Implemented for the integer and float types, `bool`, `char`, `()`, arrays, slices, `str`, `String`,
 `Vec<T>`, `Box<T>`, `Option<T>`, tuples of up to four, and `Secret<T>` itself.
 
+For a struct of your own, [`impl_wipe!`](#impl_wipe) writes it from the list of fields. Write it
+by hand for an enum, a type with parameters, or a type that has to do more than wipe each field:
+
 ```rust
-use vault_lib::{Secret, Wipe};
+use vault_lib::Wipe;
+
+enum Credential {
+    Token(String),
+    Key([u8; 32]),
+}
+
+impl Wipe for Credential {
+    fn wipe(&mut self) {
+        match self {
+            Credential::Token(token) => token.wipe(),
+            Credential::Key(key) => key.wipe(),
+        }
+    }
+}
+```
+
+The secret's own storage is zeroed after `wipe` whatever `wipe` did, so a struct of plain fields is
+cleared even if its `wipe` forgets one.
+
+### `impl_wipe!`
+
+```rust
+impl_wipe!(Name { field, field, ... });   // a struct with named fields
+impl_wipe!(Name(0, 1, ...));              // a tuple struct
+```
+
+Implements `Wipe` for a struct of your own by wiping every field.
+
+```rust
+use vault_lib::{impl_wipe, Secret};
 
 struct Login {
     user: String,
     password: String,
 }
 
-impl Wipe for Login {
-    fn wipe(&mut self) {
-        self.user.wipe();
-        self.password.wipe();
-    }
-}
+impl_wipe!(Login { user, password });
 
 let login = Secret::from(Login { user: "ada".into(), password: "hunter2".into() });
 ```
 
-The secret's own storage is zeroed after `wipe` whatever `wipe` did, so a struct of plain fields is
-cleared even if its `wipe` forgets one.
+Every field has to be named. Leave one out and the build stops, so a field added to the struct
+later cannot be forgotten. Each field's type has to implement `Wipe`.
+
+The macro also tells the crate whether the struct is plain data, which decides whether a secret
+of that type is hidden from forked children. It is when every field is: numbers, `bool`, `char`,
+arrays and tuples of them, and other structs that got their `Wipe` from the macro.
+
+```rust
+use vault_lib::{impl_wipe, Secret};
+
+struct Keys {
+    encrypt: [u8; 32],
+    sign: [u8; 32],
+}
+
+impl_wipe!(Keys { encrypt, sign });
+
+let keys = Secret::from(Keys { encrypt: [1; 32], sign: [2; 32] });
+// `true` on Linux, Android and Apple systems: a forked child reads zeros in both keys.
+let hidden = keys.protection().fork_excluded;
+```
+
+| Struct | Wiped on drop | Hidden from forked children |
+|---|---|---|
+| Every field plain data, `Wipe` from `impl_wipe!` | yes | yes, where the system can |
+| A field that owns memory (`String`, `Vec`, `Box`), `Wipe` from `impl_wipe!` | yes | no |
+| Any struct with `Wipe` written by hand | yes | no |
+
+A struct with a `String` in it is inherited whole because zeroing it would leave the child with
+a pointer to nothing. A `Wipe` written by hand is inherited whole because the crate cannot see
+the fields.
+
+In the child a hidden struct has zero in every field, which is also what it holds after `wipe`.
+If the type's own code cannot cope with that, write its `Wipe` by hand.
+
+The macro is for structs without type parameters.
 
 ### `CloneableSecret`
 

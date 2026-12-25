@@ -40,10 +40,11 @@
 //! | Guard pages around the storage | no | where memory is mapped |
 //!
 //! "Plain data" is text, bytes, numbers and arrays, slices and tuples of
-//! them: a forked child sees zeros in their place. A value that owns
-//! other memory, such as a struct with a `String` in it, is inherited as
-//! usual, because zeroing it would leave the child with broken pointers.
-//! Windows has no `fork`.
+//! them: a forked child sees zeros in their place. A struct of your own
+//! made only of plain data counts too, when [`impl_wipe!`] writes its
+//! [`Wipe`]. A value that owns other memory, such as a struct with a
+//! `String` in it, is inherited as usual, because zeroing it would leave
+//! the child with broken pointers. Windows has no `fork`.
 //!
 //! The operating-system protections are requests, and a request can be
 //! refused. [`Secret::protection`] reports what was done for a given
@@ -246,6 +247,12 @@ pub use crate::vault::{
 #[cfg_attr(docsrs, doc(cfg(feature = "crypt-io")))]
 pub use crate::vault::{HkdfSha256, HkdfSha512};
 pub use crate::wipe::{wipe_bytes, Wipe};
+
+/// What `impl_wipe!` expands to. Not part of the API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::wipe::ZeroValid;
+}
 #[cfg(feature = "zeroize")]
 #[cfg_attr(docsrs, doc(cfg(feature = "zeroize")))]
 pub use crate::zeroize_impl::Zeroized;

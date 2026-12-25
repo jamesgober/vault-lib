@@ -292,8 +292,10 @@ I would rather you know what this does not do.
 - **Locking keeps a secret out of swap, not out of a hibernation image.**
 - **Dump exclusion covers the dumps the operating system writes.** A dump taken by a debugger or
   another tool does not consult it. Apple systems have no such call at all.
-- **Fork exclusion covers plain data:** text, bytes, numbers and arrays of them. A struct that
-  owns other memory is inherited as usual, because zeroing it would break the child.
+- **Fork exclusion covers plain data:** text, bytes, numbers and arrays of them, and a struct of
+  yours made only of those when `impl_wipe!` writes its `Wipe`. A struct that owns other memory
+  is inherited as usual, because zeroing it would break the child, and so is one whose `Wipe`
+  you wrote by hand, because the crate cannot see its fields.
 - **The protections cover the value itself.** `Secret<String>` protects the pointer, not the text.
   Use `SecretString` and `SecretSlice`.
 - **The comparison is written in Rust.** It has no data-dependent exit and the compiler is kept
@@ -375,6 +377,9 @@ wrap it: `Secret::from(Zeroized(their_key))`.
 - **One way to read** - `expose_secret()`, or `with(|value| ...)` to use the value in place.
 - **Wiped on drop** - the value is wiped, dropped, and its storage zeroed with writes the compiler
   cannot remove. A `String` or `Vec` you hand over has its buffer wiped too.
+- **Your own types in one line** - `impl_wipe!(Keys { encrypt, sign })` gives a struct its
+  `Wipe`, and the build stops if a field is left out. A struct of plain data is hidden from
+  forked children like a bare key.
 - **No stray copies** - the value is stored once and never moves. Moving a `Secret` moves a
   pointer.
 - **A secret that grows** - `SecretBuffer` takes a secret a piece at a time: typed, read from a
@@ -427,17 +432,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-vault-lib = "0.5"
+vault-lib = "0.6"
 
 # With optional features:
-vault-lib = { version = "0.5", features = [
+vault-lib = { version = "0.6", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-vault-lib = { version = "0.5", default-features = false }
+vault-lib = { version = "0.6", default-features = false }
 ```
 
 ## Quick Start
@@ -486,9 +491,9 @@ fn main() {
 
 The single secret, the sealed and encrypted secrets, the growing buffer and the vault are all
 here and tested. 0.2 made the vault shorter to use, 0.3 lets a vault entry be kept sealed or
-encrypted, 0.4 adds `SecretBuffer`, and 0.5 makes small secrets cheap to make and drop from many
-threads at once. Before 1.0 I still want fork exclusion for types of your own, and then time in
-real use. 0.x releases may change the API; every change is listed in the
+encrypted, 0.4 adds `SecretBuffer`, 0.5 makes small secrets cheap to make and drop from many
+threads at once, and 0.6 adds `impl_wipe!` for structs of your own. What it needs before 1.0 is
+time in real use. 0.x releases may change the API; every change is listed in the
 [changelog](./CHANGELOG.md) with how to move over.
 
 ## Performance

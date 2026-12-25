@@ -8,12 +8,149 @@ use core::mem::{size_of, size_of_val};
 use core::sync::atomic::{compiler_fence, Ordering};
 
 /// Whether all-zero bytes are a valid value of a type that is safe to
-/// drop. The type cannot be named outside the crate, so only the crate's
-/// own implementations can claim it: getting it wrong would hand a forked
-/// child a null `Box` or `Vec`.
-#[allow(unreachable_pub, missing_debug_implementations)]
+/// drop. Only the crate's own implementations for plain data, and
+/// [`impl_wipe!`](crate::impl_wipe), which works it out from a struct's
+/// fields, can claim it: getting it wrong would hand a forked child a
+/// null `Box` or `Vec`.
+#[doc(hidden)]
+#[allow(missing_debug_implementations)]
 #[derive(Clone, Copy)]
 pub struct ZeroValid(pub(crate) bool);
+
+impl ZeroValid {
+    /// What the type of one field says. The field is named by a
+    /// function that borrows it, which is never called.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __field<S, T: ?Sized + Wipe>(_field: fn(&S) -> &T) -> Self {
+        T::ZERO_VALID
+    }
+
+    /// A struct is plain data if every one of its fields is.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __all(fields: &[Self]) -> Self {
+        let mut index = 0;
+        while index < fields.len() {
+            if !fields[index].0 {
+                return Self(false);
+            }
+            index += 1;
+        }
+        Self(true)
+    }
+}
+
+/// Implement [`Wipe`] for a struct of your own by wiping every field.
+///
+/// ```
+/// use vault_lib::{impl_wipe, ExposeSecret, Secret};
+///
+/// struct Keys {
+///     encrypt: [u8; 32],
+///     sign: [u8; 32],
+/// }
+///
+/// impl_wipe!(Keys { encrypt, sign });
+///
+/// let keys = Secret::from(Keys { encrypt: [1; 32], sign: [2; 32] });
+/// assert_eq!(keys.expose_secret().sign[0], 2);
+/// ```
+///
+/// Every field has to be named, so a field added to the struct later
+/// cannot be left out of the wipe: the build stops until it is listed.
+///
+/// ```compile_fail
+/// struct Keys {
+///     encrypt: [u8; 32],
+///     sign: [u8; 32],
+/// }
+///
+/// // `sign` is missing.
+/// vault_lib::impl_wipe!(Keys { encrypt });
+/// ```
+///
+/// A tuple struct lists its fields by number:
+///
+/// ```
+/// use vault_lib::impl_wipe;
+///
+/// struct SessionKey([u8; 32]);
+///
+/// impl_wipe!(SessionKey(0));
+/// ```
+///
+/// # Forked children
+///
+/// A secret whose type is plain data, with no pointer to memory
+/// elsewhere, is hidden from forked children: the child reads zeros.
+/// The crate knows that about text, bytes, numbers and arrays of them.
+/// With this macro it knows it about a struct of yours too, when every
+/// field is plain data, because it sees the type of every field. A
+/// struct with a `String` or a `Vec` in it gets its `Wipe` and is
+/// inherited as usual.
+///
+/// ```
+/// use vault_lib::{impl_wipe, Secret};
+///
+/// struct Keys {
+///     encrypt: [u8; 32],
+///     sign: [u8; 32],
+/// }
+/// impl_wipe!(Keys { encrypt, sign });
+///
+/// struct Login {
+///     user: String,
+///     password: String,
+/// }
+/// impl_wipe!(Login { user, password });
+///
+/// let keys = Secret::from(Keys { encrypt: [1; 32], sign: [2; 32] });
+/// let login = Secret::from(Login { user: "ada".into(), password: "hunter2".into() });
+///
+/// // `Keys` gets what a bare key gets.
+/// let bare = Secret::from([0u8; 32]);
+/// assert_eq!(keys.protection().fork_excluded, bare.protection().fork_excluded);
+/// # #[cfg(all(unix, not(miri)))]
+/// assert!(!login.protection().fork_excluded);
+/// # let _ = login;
+/// ```
+///
+/// In the child such a struct has zero in every field, which is also
+/// what it holds after `wipe`. A type whose own code cannot cope with
+/// that should not be given this macro: write its [`Wipe`] by hand and
+/// it is inherited whole.
+///
+/// The macro is for structs without type parameters. For anything else
+/// implement [`Wipe`] by hand.
+#[macro_export]
+macro_rules! impl_wipe {
+    ($name:ident { $($field:tt),+ $(,)? }) => {
+        $crate::impl_wipe!(@fields $name $($field)+);
+    };
+    ($name:ident ( $($field:tt),+ $(,)? )) => {
+        $crate::impl_wipe!(@fields $name $($field)+);
+    };
+    (@fields $name:ident $($field:tt)+) => {
+        impl $crate::Wipe for $name {
+            const ZERO_VALID: $crate::__private::ZeroValid =
+                $crate::__private::ZeroValid::__all(&[
+                    $($crate::__private::ZeroValid::__field::<$name, _>(|value| &value.$field)),+
+                ]);
+
+            fn wipe(&mut self) {
+                // Never called. It builds the struct from the listed
+                // fields, so the compiler names a field that is missing
+                // or listed twice, now or when one is added later.
+                #[allow(unreachable_code, clippy::diverging_sub_expression)]
+                let _ = || -> $name {
+                    $name { $($field: ::core::unreachable!()),+ }
+                };
+                $($crate::Wipe::wipe(&mut self.$field);)+
+            }
+        }
+    };
+}
 
 /// A value that can overwrite its own contents.
 ///
@@ -25,25 +162,42 @@ pub struct ZeroValid(pub(crate) bool);
 ///
 /// The crate implements `Wipe` for the integer and float types, `bool`,
 /// `char`, arrays, slices, `str`, `String`, `Vec`, `Box`, `Option` and
-/// small tuples. For your own type, wipe each field:
+/// small tuples. For a struct of your own,
+/// [`impl_wipe!`](crate::impl_wipe) writes it from the list of fields:
 ///
 /// ```
-/// use vault_lib::{Secret, Wipe};
+/// use vault_lib::{impl_wipe, Secret};
 ///
 /// struct Login {
 ///     user: String,
 ///     password: String,
 /// }
 ///
-/// impl Wipe for Login {
-///     fn wipe(&mut self) {
-///         self.user.wipe();
-///         self.password.wipe();
-///     }
-/// }
+/// impl_wipe!(Login { user, password });
 ///
 /// let login = Secret::from(Login { user: "ada".into(), password: "hunter2".into() });
 /// # let _ = login;
+/// ```
+///
+/// Or write it by hand, for an enum, a type with parameters, or a type
+/// that needs to do more than wipe each field:
+///
+/// ```
+/// use vault_lib::Wipe;
+///
+/// enum Credential {
+///     Token(String),
+///     Key([u8; 32]),
+/// }
+///
+/// impl Wipe for Credential {
+///     fn wipe(&mut self) {
+///         match self {
+///             Credential::Token(token) => token.wipe(),
+///             Credential::Key(key) => key.wipe(),
+///         }
+///     }
+/// }
 /// ```
 ///
 /// After `wipe` the value must still be valid to use and to drop.
@@ -53,8 +207,9 @@ pub trait Wipe {
 
     /// Whether a value made of all-zero bytes is a valid value of this
     /// type that is safe to drop. Secrets of such types can live in memory
-    /// the operating system zeroes in a forked child. Only the crate's own
-    /// implementations for plain data set it.
+    /// the operating system zeroes in a forked child. The crate's own
+    /// implementations for plain data set it, and `impl_wipe!` works it
+    /// out for a struct from its fields.
     #[doc(hidden)]
     const ZERO_VALID: ZeroValid = ZeroValid(false);
 

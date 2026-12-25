@@ -27,7 +27,7 @@ report, a worker process inherits credentials it never needed. `vault-lib` close
 | Left in a `String` or `Vec` you passed in | The source buffer is wiped, spare capacity included, before it is freed. |
 | Written to swap | The storage is locked in RAM where the system allows. |
 | Written to a crash dump | The storage is left out of dumps on Linux, Android and Windows. |
-| Inherited by a forked child | Plain data is hidden from children on Linux, Android and Apple systems. |
+| Inherited by a forked child | Plain data is hidden from children on Linux, Android and Apple systems. A struct of plain data counts when `impl_wipe!` writes its `Wipe`. |
 | Reached by a buffer overrun | Each mapping sits between pages that cannot be read or written. |
 | Read through a stray pointer | A `Sealed` secret's pages have no access between reads. Touching them stops the process. A vault entry can be kept the same way. |
 | Read out of a partial copy of memory | An `Encrypted` secret is ciphertext except for the length of a read. A vault entry can be kept the same way. |
@@ -117,8 +117,9 @@ How it is checked:
   with several threads. Miri cannot make system calls, so there the pool runs on a stand-in built
   on the global allocator; everything above the system calls is the real code.
 - The tests run on Linux (x86-64, AArch64, 32-bit x86, musl), macOS and Windows (64 and 32-bit).
-- The fork tests check in a real child process that plain data reads as zeros, that other values
-  are intact, and that the child can go on making and dropping secrets.
+- The fork tests check in a real child process that plain data reads as zeros, a struct of plain
+  data included, that other values are intact, and that the child can go on making and dropping
+  secrets.
 - Tests that fill and release the pool from many threads check that no two secrets overlap and
   that released memory is zero before it is reused.
 - A thread keeps a few small blocks for its next secrets. They are zeroed like every block that

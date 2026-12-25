@@ -11,6 +11,29 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+A struct of your own gets its `Wipe` in one line, and is hidden from forked children when it is
+plain data.
+
+### Added
+
+- `impl_wipe!`: implement `Wipe` for a struct by naming its fields,
+  `impl_wipe!(Keys { encrypt, sign })`, or `impl_wipe!(SessionKey(0))` for a tuple struct. Every
+  field has to be named, so the build stops if one is left out or added later and forgotten.
+- A secret whose type got its `Wipe` from `impl_wipe!`, and whose fields are all plain data, is
+  hidden from forked children the way a bare key is. Until now only the crate's own types were.
+  `protection().fork_excluded` reports it.
+
+### Notes
+
+- Code written for 0.5 compiles unchanged. A `Wipe` written by hand keeps working and is
+  inherited by a forked child as before, because the crate cannot see its fields.
+- In a forked child a hidden struct has zero in every field, which is also what it holds after
+  `wipe`. A type whose own code cannot cope with that should keep a hand-written `Wipe`.
+- The macro is for structs without type parameters. Enums and generic types implement `Wipe` by
+  hand.
+
 ## [0.5.0] - 2026-12-25
 
 Small secrets are cheap to make and drop from many threads at once. Nothing in the API changed.
@@ -267,7 +290,8 @@ secrets that warrant them, and a vault of named secrets for many threads.
 - The vault compares tokens and keys. It does not check passwords: store a password hash and
   let the hashing function compare.
 
-[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/jamesgober/vault-lib/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/jamesgober/vault-lib/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/jamesgober/vault-lib/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...v0.3.0

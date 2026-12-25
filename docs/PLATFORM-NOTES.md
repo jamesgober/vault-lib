@@ -79,11 +79,12 @@ crate asks the system to leave the secret out:
 Either way a handle that exists in the child reads as zeros and can be dropped normally.
 
 "Plain data" means text, bytes, numbers, `bool`, `char`, and arrays, slices and tuples of them:
-types for which all-zero bytes are a valid value. A secret of any other type, such as a struct of
-your own or anything holding a `String`, `Vec` or `Box`, is inherited whole and reports
-`fork_excluded: false`. Zeroing such a value would leave the child with null pointers it would
-then try to free. If you need a struct hidden from children, keep its bytes in a `SecretBytes` or
-an array.
+types for which all-zero bytes are a valid value. A struct of your own counts when every field is
+plain data and its `Wipe` comes from `impl_wipe!`, which is how the crate gets to see the fields.
+
+A secret of any other type is inherited whole and reports `fork_excluded: false`: anything
+holding a `String`, `Vec` or `Box`, and any struct whose `Wipe` was written by hand. Zeroing a
+value that owns memory would leave the child with null pointers it would then try to free.
 
 Locks are not inherited across `fork`. In the child the crate asks for them again from its
 `pthread_atfork` handler.

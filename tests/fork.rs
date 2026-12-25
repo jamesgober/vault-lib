@@ -13,7 +13,9 @@
 ))]
 #![allow(clippy::unwrap_used)]
 
-use vault_lib::{ExposeSecret, Protection, Sealed, Secret, SecretBytes, SecretString, Wipe};
+use vault_lib::{
+    impl_wipe, ExposeSecret, Protection, Sealed, Secret, SecretBytes, SecretString, Wipe,
+};
 
 extern "C" {
     fn fork() -> i32;
@@ -61,6 +63,55 @@ impl Wipe for Login {
         self.user.wipe();
         self.password.wipe();
     }
+}
+
+/// A struct of plain data, with its `Wipe` from the macro.
+struct Keys {
+    encrypt: [u8; 32],
+    sign: [u8; 32],
+    counter: u64,
+}
+impl_wipe!(Keys {
+    encrypt,
+    sign,
+    counter
+});
+
+/// The same shape with its `Wipe` written by hand.
+struct ByHand {
+    key: [u8; 32],
+}
+
+impl Wipe for ByHand {
+    fn wipe(&mut self) {
+        self.key.wipe();
+    }
+}
+
+fn a_struct_of_plain_data_is_zero_in_the_child() {
+    let keys = Secret::from(Keys {
+        encrypt: [0xA1; 32],
+        sign: [0xB2; 32],
+        counter: 77,
+    });
+    let bare = Secret::from([0xABu8; 32]);
+    let hidden = keys.protection().fork_excluded;
+    assert_eq!(hidden, bare.protection().fork_excluded);
+    // Without the macro the crate cannot know, and the value is
+    // inherited.
+    let by_hand = Secret::from(ByHand { key: [0xC3; 32] });
+    assert!(!by_hand.protection().fork_excluded);
+
+    let code = in_child(|| {
+        let seen = keys.expose_secret();
+        let zero = seen.encrypt == [0; 32] && seen.sign == [0; 32] && seen.counter == 0;
+        let whole = seen.encrypt == [0xA1; 32] && seen.sign == [0xB2; 32] && seen.counter == 77;
+        let inherited = by_hand.expose_secret().key == [0xC3; 32];
+        // Dropping the zeroed struct in the child is fine.
+        drop((keys, by_hand));
+        inherited && if hidden { zero } else { whole }
+    });
+    assert_eq!(code, 0);
 }
 
 fn plain_data_is_zero_in_the_child() {
@@ -196,6 +247,7 @@ fn a_sealed_secret_is_zero_in_the_child() {
 fn test_fork_behaviour() {
     assert!(Protection::supported().fork_excluded);
     plain_data_is_zero_in_the_child();
+    a_struct_of_plain_data_is_zero_in_the_child();
     parent_keeps_its_values_after_fork();
     values_with_pointers_are_inherited_whole();
     a_refused_lock_only_costs_the_lock();
