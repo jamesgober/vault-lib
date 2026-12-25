@@ -82,6 +82,28 @@ pub trait Cipher: Send + Sync {
     fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError>;
 }
 
+macro_rules! cipher_through {
+    ($($pointer:ty),*) => {$(
+        /// A cipher behind a pointer is a cipher, so one can be shared
+        /// between several secrets.
+        impl<C: Cipher + ?Sized> Cipher for $pointer {
+            fn overhead(&self) -> usize {
+                (**self).overhead()
+            }
+
+            fn seal(&self, plain: &[u8], sealed: &mut [u8]) -> Result<(), CipherError> {
+                (**self).seal(plain, sealed)
+            }
+
+            fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError> {
+                (**self).open(sealed, plain)
+            }
+        }
+    )*};
+}
+
+cipher_through!(&C, Box<C>, std::sync::Arc<C>);
+
 /// A [`Cipher`] could not encrypt or decrypt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CipherError;
@@ -238,6 +260,15 @@ impl<C: Cipher> Encrypted<C> {
                 .map(f)
                 .map_err(|_| Error::InvalidUtf8)
         })?
+    }
+
+    /// Decrypt the secret into protected memory of its own.
+    pub(crate) fn to_secret(&self) -> Result<SecretBytes, Error> {
+        let mut plain = SecretBytes::zeroed(self.len());
+        self.cipher
+            .open(&self.sealed, plain.expose_secret_mut())
+            .map_err(|_| Error::Cipher)?;
+        Ok(plain)
     }
 
     /// How many bytes the secret has.

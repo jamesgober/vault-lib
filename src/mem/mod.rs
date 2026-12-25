@@ -142,6 +142,38 @@ unsafe fn release(ptr: *mut u8, size: usize, align: usize, origin: Origin) {
     }
 }
 
+/// Move the `size` bytes of a stored value into a new block acquired as
+/// `how` asks, then zero the old block and give it back.
+///
+/// On failure nothing has been touched and the value is where it was.
+///
+/// # Safety
+///
+/// `old`, `size`, `align` and `origin` must describe a block from
+/// [`acquire`] that holds a live value of that size and alignment. On
+/// success the value lives at the returned pointer, and the old block
+/// must not be used or released again.
+#[cfg(feature = "std")]
+unsafe fn relocate(
+    old: *mut u8,
+    size: usize,
+    align: usize,
+    origin: Origin,
+    how: How,
+    zeroable: bool,
+) -> Result<(NonNull<u8>, Origin), Error> {
+    let (raw, new_origin) = acquire(size, align, how, zeroable)?;
+    // SAFETY: the old block holds `size` bytes and the new one has room
+    // for them; they are different blocks. Once the bytes are copied the
+    // old block holds no live value, so it is zeroed and returned.
+    unsafe {
+        ptr::copy_nonoverlapping(old, raw.as_ptr(), size);
+        zero_raw(old, size);
+        release(old, size, align, origin);
+    }
+    Ok((raw, new_origin))
+}
+
 /// An owned value in protected memory. Wiped and zeroed on drop.
 ///
 /// The type is `pub` only because it appears in the sealed trait behind
@@ -195,6 +227,76 @@ impl<T: Wipe> SecureBox<T> {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Wipe> SecureBox<T> {
+    /// Move the value into memory acquired as `how` asks, leaving
+    /// nothing behind. On failure the value is wiped and dropped.
+    pub(crate) fn rehome(self, how: How) -> Result<Self, Error> {
+        let old = self.ptr.as_ptr().cast::<u8>();
+        // SAFETY: the block is this box's own and holds its `T`. If the
+        // call fails `self` is dropped as usual by the `?`.
+        let (raw, origin) = unsafe {
+            relocate(
+                old,
+                size_of::<T>(),
+                align_of::<T>(),
+                self.origin,
+                how,
+                T::ZERO_VALID.0,
+            )
+        }?;
+        // The old block is gone, so the old box must not run its drop.
+        core::mem::forget(self);
+        Ok(Self {
+            ptr: raw.cast::<T>(),
+            origin,
+            _owns: PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Wipe> SecureBox<[T]> {
+    /// As [`SecureBox::rehome`], for a slice.
+    pub(crate) fn rehome_slice(self, how: How) -> Result<Self, Error> {
+        let len = self.get().len();
+        let size = size_of_val(self.get());
+        let old = self.ptr.as_ptr().cast::<u8>();
+        // SAFETY: the block is this box's own and holds its `len`
+        // elements. If the call fails `self` is dropped as usual.
+        let (raw, origin) = unsafe {
+            relocate(
+                old,
+                size,
+                align_of::<T>(),
+                self.origin,
+                how,
+                T::ZERO_VALID.0,
+            )
+        }?;
+        // The old block is gone, so the old box must not run its drop.
+        core::mem::forget(self);
+        let ptr = ptr::slice_from_raw_parts_mut(raw.as_ptr().cast::<T>(), len);
+        // SAFETY: `raw` is not null, so neither is the slice.
+        let ptr = unsafe { NonNull::new_unchecked(ptr) };
+        Ok(Self {
+            ptr,
+            origin,
+            _owns: PhantomData,
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl SecureBox<str> {
+    /// As [`SecureBox::rehome`], for text.
+    pub(crate) fn rehome_str(self, how: How) -> Result<Self, Error> {
+        self.into_bytes()
+            .rehome_slice(how)
+            .map(SecureBox::into_str_unchecked)
     }
 }
 
@@ -444,6 +546,25 @@ impl<T: ?Sized + Wipe> SecureBox<T> {
         // and still owns; the caller vouches for how the value is used.
         unsafe { pool::protect(self.origin - 1, access) }
     }
+
+    /// Give the value's pages full access again, to stay that way, and
+    /// lock them again where taking access away undid the lock.
+    ///
+    /// For a value stored with [`How::ALONE`]; `false` for any other
+    /// and where the system refuses to open the pages.
+    pub(crate) fn reopen(&self) -> bool {
+        // SAFETY: a `SecureBox` always points at a live value; taking
+        // its size reads the pointer's own length, not the value.
+        if unsafe { size_of_val::<T>(self.ptr.as_ref()) } == 0 {
+            return true;
+        }
+        if self.origin == 0 {
+            return false;
+        }
+        // SAFETY: the origin names the chunk this box's block came from
+        // and still owns, and full access forbids nothing.
+        unsafe { pool::reopen(self.origin - 1) }
+    }
 }
 
 impl<T: ?Sized + Wipe> Drop for SecureBox<T> {
@@ -605,5 +726,75 @@ mod tests {
             assert!(big.protection().guard_pages);
         }
         assert_eq!(big.get().len(), 100_000);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_secure_box_rehome_moves_the_value_and_zeroes_where_it_was() {
+        let boxed = SecureBox::new([0xABu8; 48], How::PLAIN).unwrap();
+        let before = boxed.get().as_ptr();
+        let _ = spy::take();
+        let moved = boxed.rehome(How::ALONE).unwrap();
+        // The block the value left was given back, all zero.
+        let released = spy::take().unwrap();
+        assert_eq!(released.len(), 48);
+        assert!(released.iter().all(|&b| b == 0));
+        assert_eq!(moved.get(), &[0xABu8; 48]);
+        if crate::Protection::supported().guard_pages {
+            assert_ne!(moved.get().as_ptr(), before);
+        }
+        drop(moved);
+        assert!(spy::take().unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_secure_box_rehome_keeps_slices_and_text_whole() {
+        let numbers = SecureBox::from_vec(vec![1u32, 2, 3, 4, 5], How::PLAIN).unwrap();
+        let numbers = numbers.rehome_slice(How::ALONE).unwrap();
+        assert_eq!(numbers.get(), &[1, 2, 3, 4, 5]);
+        let text = SecureBox::from_str("pässword", How::PLAIN).unwrap();
+        let text = text.rehome_str(How::ALONE).unwrap();
+        assert_eq!(text.get(), "pässword");
+        let back = text.rehome_str(How::PLAIN).unwrap();
+        assert_eq!(back.get(), "pässword");
+        let empty = SecureBox::<[u8]>::zeroed(0, How::PLAIN).unwrap();
+        assert_eq!(empty.rehome_slice(How::ALONE).unwrap().get().len(), 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_secure_box_rehome_runs_no_destructor() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct Counted(u64);
+        impl Wipe for Counted {
+            fn wipe(&mut self) {
+                self.0 = 0;
+            }
+        }
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                let _ = DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let boxed = SecureBox::new(Counted(7), How::PLAIN).unwrap();
+        let moved = boxed.rehome(How::ALONE).unwrap();
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        assert_eq!(moved.get().0, 7);
+        drop(moved);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_secure_box_reopen_needs_pages_of_its_own() {
+        let shared = SecureBox::new([1u8; 16], How::PLAIN).unwrap();
+        assert!(!shared.reopen());
+        let alone = SecureBox::new([1u8; 16], How::ALONE).unwrap();
+        assert_eq!(alone.reopen(), crate::Protection::supported().guard_pages);
+        assert_eq!(alone.get(), &[1u8; 16]);
+        let nothing = SecureBox::new((), How::ALONE).unwrap();
+        assert!(nothing.reopen());
     }
 }

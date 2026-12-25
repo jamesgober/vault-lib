@@ -131,6 +131,13 @@ poor fit for thousands; small secrets in bulk belong in `Secret`, which shares p
 In a forked child a sealed secret of plain data reads as zeros, like any other secret, and the
 child can open, close and drop it.
 
+A vault entry made with `sealed()` is a sealed secret and all of the above holds for it. Two
+things follow for the vault. A strict vault refuses a sealed entry on Windows, with
+`Error::LockRefused`, because the entry would not be locked in RAM; elsewhere it keeps one. And
+the vault does not report a failed lock for a sealed entry on Windows, since nothing failed.
+Taking a sealed entry out of the vault opens its pages for good and, on Windows, locks them
+again.
+
 ## What a secret's type has to do with it
 
 The protections cover the bytes of the value itself. A `Secret<[u8; 32]>` or a `SecretString` is

@@ -4,10 +4,11 @@ mod cache;
 mod gate;
 #[cfg(feature = "crypt-io")]
 mod hkdf;
+mod keep;
 mod seams;
 mod sync;
 
-use core::any::{Any, TypeId};
+use core::any::TypeId;
 use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -21,16 +22,46 @@ pub use self::hkdf::{HkdfSha256, HkdfSha512};
 pub use self::seams::{Clock, Event, EventKind, Kdf, KdfError, Observer, Store, StoreError};
 
 use self::gate::{Gate, Readers, Ticket};
+use self::keep::{bytes_of, Bytes, Coded, Keep, SharedCipher, Stored};
 use self::seams::Monotonic;
 use crate::ct::constant_time_eq;
+use crate::encrypted::Cipher;
+use crate::sealed::Sealed;
 use crate::secret::{ExposeSecret, ExposeSecretMut, Secret, SecretBytes};
+use crate::sys::SEAL_KEEPS_LOCK;
 use crate::wipe::{wipe_bytes, Wipe};
 use crate::{Error, Protection};
 
-/// What an entry holds: a `Secret<T>` with its type erased.
-type Stored = Box<dyn Any + Send + Sync>;
-/// Reads an entry's value as bytes.
+/// Reads what a plain entry keeps as bytes.
 type View = fn(&Stored) -> &[u8];
+
+fn view_text(stored: &Stored) -> &[u8] {
+    match stored.downcast_ref::<Secret<str>>() {
+        Some(secret) => secret.expose_secret().as_bytes(),
+        None => &[],
+    }
+}
+
+fn view_raw(stored: &Stored) -> &[u8] {
+    match stored.downcast_ref::<SecretBytes>() {
+        Some(secret) => secret.expose_secret(),
+        None => &[],
+    }
+}
+
+/// Turns what an entry keeps into a plain `Secret<T>`, for a guard to
+/// own. Made where the entry is, which is where `T` is known to be fit
+/// to cross threads.
+type Unpack = fn(Stored) -> Result<Stored, Error>;
+
+fn unpack_as<T>(stored: Stored) -> Result<Stored, Error>
+where
+    T: ?Sized + Wipe + Send + Sync + 'static,
+{
+    let secret: Stored = Box::new(keep::into_secret::<T>(stored)?);
+    Ok(secret)
+}
+
 type Map = HashMap<Arc<str>, Arc<Entry>>;
 
 /// Reader slots per vault. A thread beyond this many shares a slot with
@@ -38,30 +69,6 @@ type Map = HashMap<Arc<str>, Arc<Entry>>;
 const SLOTS: usize = 64;
 /// Independent maps the names are spread over.
 const SHARDS: usize = 16;
-
-fn view_str(stored: &Stored) -> &[u8] {
-    stored
-        .downcast_ref::<Secret<str>>()
-        .map_or(&[], |s| s.expose_secret().as_bytes())
-}
-
-fn view_bytes(stored: &Stored) -> &[u8] {
-    stored
-        .downcast_ref::<Secret<[u8]>>()
-        .map_or(&[], |s| s.expose_secret())
-}
-
-/// The byte view for a secret of type `T`, if it is text or bytes.
-fn view_of<T: ?Sized + 'static>() -> Option<View> {
-    let kind = TypeId::of::<T>();
-    if kind == TypeId::of::<str>() {
-        Some(view_str)
-    } else if kind == TypeId::of::<[u8]>() {
-        Some(view_bytes)
-    } else {
-        None
-    }
-}
 
 /// A small number that differs between threads, to pick a reader slot.
 fn hint() -> usize {
@@ -75,9 +82,17 @@ fn hint() -> usize {
 struct Entry {
     name: Arc<str>,
     gate: Gate<Stored>,
-    /// The `T` of the `Secret<T>` inside.
+    /// The `T` of the secret inside.
     kind: TypeId,
+    /// Whether that is text or bytes, if it is either.
+    bytes: Option<Bytes>,
+    /// How the secret is kept.
+    keep: Keep,
+    /// Reads a plain text or bytes entry as bytes. `None` for any other
+    /// entry, which goes the long way round.
     view: Option<View>,
+    /// Turns what is kept into a plain secret of the entry's type.
+    unpack: Unpack,
     private: bool,
     once: bool,
     /// Set by whoever uses up a one-time entry.
@@ -93,6 +108,7 @@ struct Shared {
     observer: Option<Box<dyn Observer>>,
     store: Option<Box<dyn Store>>,
     kdf: Option<Box<dyn Kdf>>,
+    cipher: Option<SharedCipher>,
     strict: bool,
 }
 
@@ -337,23 +353,44 @@ impl Shared {
         F: FnOnce(&T) -> R,
     {
         Self::check_fetch::<T>(entry)?;
-        let result = self.use_stored(entry, pin, |stored| {
-            let secret = stored.downcast_ref::<Secret<T>>()?;
-            let f = f.take()?;
-            Some(f(secret.expose_secret()))
-        })?;
-        let value = result.ok_or(Error::WrongType)?;
+        let value = self.use_stored(entry, pin, |stored| {
+            // The common case first: a secret kept as it came.
+            if let Some(secret) = stored.downcast_ref::<Secret<T>>() {
+                let f = f.take().ok_or(Error::WrongType)?;
+                return Ok(f(secret.expose_secret()));
+            }
+            keep::read_kept(stored, f)
+        })??;
         self.emit(EventKind::Read, &entry.name);
         Ok(value)
     }
 
+    /// Run `f` on the bytes of a text or bytes entry.
+    fn peek_bytes<R>(
+        &self,
+        entry: &Entry,
+        pin: &mut Option<Ticket>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, Error> {
+        // The common case first: a secret kept as it came.
+        if let Some(view) = entry.view {
+            return self.peek(entry, pin, |stored| f(view(stored)));
+        }
+        let which = entry.bytes.ok_or(Error::NotBytes)?;
+        self.peek(entry, pin, |stored| keep::with_bytes(which, stored, f))?
+    }
+
     /// Keep the entry's secret readable for a guard.
-    fn hold<T: ?Sized + 'static>(
+    #[inline]
+    fn hold<T: ?Sized + Wipe + 'static>(
         &self,
         entry: &Arc<Entry>,
         pin: &mut Option<Ticket>,
     ) -> Result<Hold, Error> {
         Self::check_fetch::<T>(entry)?;
+        if entry.keep != Keep::Plain {
+            return self.hold_kept::<T>(entry, pin);
+        }
         let hold = if entry.once {
             Hold::Owned(self.take_stored(entry, pin)?)
         } else {
@@ -364,6 +401,53 @@ impl Shared {
                     .enter(&self.readers, hint())
                     .ok_or(Error::NotFound)?,
             };
+            Hold::Ticket(Some(ticket))
+        };
+        self.emit(EventKind::Read, &entry.name);
+        Ok(hold)
+    }
+
+    /// As [`hold`](Self::hold), for an entry that is sealed or
+    /// encrypted.
+    #[cold]
+    fn hold_kept<T: ?Sized + Wipe + 'static>(
+        &self,
+        entry: &Arc<Entry>,
+        pin: &mut Option<Ticket>,
+    ) -> Result<Hold, Error> {
+        let hold = if entry.once {
+            // The guard owns the secret from here on, as a plain one.
+            Hold::Owned((entry.unpack)(self.take_stored(entry, pin)?)?)
+        } else if entry.keep == Keep::Encrypted {
+            // Nothing in the vault can be lent, so the guard gets a
+            // decrypted copy of its own, wiped when it is dropped.
+            let copy = self.peek(entry, pin, |stored| {
+                stored
+                    .downcast_ref::<Coded>()
+                    .ok_or(Error::WrongType)
+                    .and_then(Coded::open)
+            })??;
+            Hold::Owned(copy)
+        } else {
+            let ticket = match pin.take() {
+                Some(ticket) => ticket,
+                None => entry
+                    .gate
+                    .enter(&self.readers, hint())
+                    .ok_or(Error::NotFound)?,
+            };
+            // SAFETY: the ticket was just taken and is held until the
+            // end of this block or handed to the guard.
+            let stored = unsafe { entry.gate.value() };
+            let opened = stored
+                .downcast_ref::<Sealed<T>>()
+                .is_some_and(Sealed::enter);
+            if !opened {
+                entry.gate.leave(&self.readers, ticket);
+                return Err(Error::SealFailed);
+            }
+            // A guard with a ticket for a sealed entry is counted in as
+            // a reader of the sealed secret until it is dropped.
             Hold::Ticket(Some(ticket))
         };
         self.emit(EventKind::Read, &entry.name);
@@ -425,7 +509,10 @@ impl Drop for Shared {
 /// | Saved | [`entry().saved()`](EntryBuilder::saved) | as above; also written to the [`Store`] |
 ///
 /// An entry can also be [private](EntryBuilder::private): it can be
-/// matched against and used to derive keys, and never fetched.
+/// matched against and used to derive keys, and never fetched. And the
+/// few entries that warrant it can be kept
+/// [sealed](EntryBuilder::sealed) or
+/// [encrypted](EntryBuilder::encrypted) between reads.
 ///
 /// ```
 /// use vault_lib::Vault;
@@ -506,6 +593,7 @@ impl Vault {
             observer: None,
             store: None,
             kdf: None,
+            cipher: None,
             strict: false,
         }
     }
@@ -560,6 +648,7 @@ impl Vault {
             saved: false,
             replace: false,
             ttl: None,
+            keep: Keep::Plain,
         }
     }
 
@@ -674,11 +763,9 @@ impl Vault {
             Shared::check_fetch::<T>(entry)?;
             shared.take_stored(entry, pin)
         })?;
-        let secret = stored
-            .downcast::<Secret<T>>()
-            .map_err(|_| Error::WrongType)?;
+        let secret = keep::into_secret::<T>(stored)?;
         shared.emit(EventKind::Read, name);
-        Ok(*secret)
+        Ok(secret)
     }
 
     /// Resolve a name once, to read the secret many times without
@@ -742,10 +829,7 @@ impl Vault {
         let shared = &*self.shared;
         let candidate = candidate.as_ref();
         shared.by_name(name, |entry, pin| {
-            let view = entry.view.ok_or(Error::NotBytes)?;
-            let equal = shared.peek(entry, pin, |stored| {
-                constant_time_eq(view(stored), candidate)
-            })?;
+            let equal = shared.peek_bytes(entry, pin, |held| constant_time_eq(held, candidate))?;
             if !equal {
                 shared.emit(EventKind::MatchFailed, name);
                 return Ok(false);
@@ -843,19 +927,16 @@ impl Vault {
 
     /// Bring a saved secret back from the store, as [`SecretBytes`].
     ///
-    /// It replaces any entry of that name.
+    /// It replaces any entry of that name. To bring it back with
+    /// options, sealed or with a time limit say, use
+    /// [`EntryBuilder::load`].
     ///
     /// # Errors
     ///
     /// [`Error::NoStore`], [`Error::Store`], or [`Error::NotFound`] if
     /// the store has nothing under that name.
     pub fn load(&self, name: &str) -> Result<(), Error> {
-        let store = self.shared.store.as_ref().ok_or(Error::NoStore)?;
-        let secret = store
-            .load(name)
-            .map_err(|_| Error::Store)?
-            .ok_or(Error::NotFound)?;
-        self.entry(name).replace().insert(secret)
+        self.entry(name).replace().load()
     }
 
     /// Whether a usable entry of that name exists.
@@ -944,6 +1025,7 @@ pub struct VaultBuilder {
     observer: Option<Box<dyn Observer>>,
     store: Option<Box<dyn Store>>,
     kdf: Option<Box<dyn Kdf>>,
+    cipher: Option<SharedCipher>,
     strict: bool,
 }
 
@@ -1096,6 +1178,43 @@ impl VaultBuilder {
         self
     }
 
+    /// The cipher [encrypted](EntryBuilder::encrypted) entries are kept
+    /// under. See [`Cipher`], which shows one built on
+    /// ChaCha20-Poly1305.
+    ///
+    /// The vault has no cipher of its own, and without this an
+    /// encrypted entry is refused with [`Error::NoCipher`].
+    ///
+    /// ```
+    /// use vault_lib::{Cipher, CipherError, Vault};
+    ///
+    /// // Stands in for an AEAD so the example needs no other crate.
+    /// struct NotARealCipher;
+    /// impl Cipher for NotARealCipher {
+    ///     fn overhead(&self) -> usize {
+    ///         0
+    ///     }
+    ///     fn seal(&self, plain: &[u8], sealed: &mut [u8]) -> Result<(), CipherError> {
+    ///         for (out, byte) in sealed.iter_mut().zip(plain) {
+    ///             *out = byte ^ 0x5a;
+    ///         }
+    ///         Ok(())
+    ///     }
+    ///     fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError> {
+    ///         self.seal(sealed, plain)
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::builder().cipher(NotARealCipher).build();
+    /// vault.entry("card.number").encrypted().insert("4111 1111 1111 1111")?;
+    /// assert_eq!(vault.with("card.number", |card: &str| card.len())?, 19);
+    /// # Ok::<(), vault_lib::Error>(())
+    /// ```
+    pub fn cipher(mut self, cipher: impl Cipher + 'static) -> Self {
+        self.cipher = Some(std::sync::Arc::new(cipher));
+        self
+    }
+
     /// Refuse any secret whose memory is not locked in RAM.
     ///
     /// ```
@@ -1129,6 +1248,7 @@ impl VaultBuilder {
                 observer: self.observer,
                 store: self.store,
                 kdf: self.kdf.or_else(default_kdf),
+                cipher: self.cipher,
                 strict: self.strict,
             }),
         }
@@ -1136,9 +1256,9 @@ impl VaultBuilder {
 }
 
 /// Options for one entry. Made by [`Vault::entry`], finished with
-/// [`insert`](Self::insert), [`scoped`](Self::scoped) or
-/// [`derive`](Self::derive).
-#[must_use = "an entry is stored by `insert`, `scoped` or `derive`"]
+/// [`insert`](Self::insert), [`scoped`](Self::scoped),
+/// [`derive`](Self::derive) or [`load`](Self::load).
+#[must_use = "an entry is stored by `insert`, `scoped`, `derive` or `load`"]
 #[derive(Debug)]
 pub struct EntryBuilder<'a> {
     vault: &'a Vault,
@@ -1148,6 +1268,17 @@ pub struct EntryBuilder<'a> {
     saved: bool,
     replace: bool,
     ttl: Option<Duration>,
+    keep: Keep,
+}
+
+/// A secret on its way into the vault, in the form it will be kept in.
+struct Parcel {
+    stored: Stored,
+    kind: TypeId,
+    bytes: Option<Bytes>,
+    unpack: Unpack,
+    /// What the system did for the memory the secret is read from.
+    protection: Protection,
 }
 
 impl EntryBuilder<'_> {
@@ -1225,6 +1356,80 @@ impl EntryBuilder<'_> {
         self
     }
 
+    /// Keep the entry's secret sealed: alone in pages of its own that
+    /// have no access at all between reads, as a [`Sealed`] secret is.
+    ///
+    /// A stray pointer or an over-read that lands on a sealed entry
+    /// stops the process and gets nothing. Each read costs two system
+    /// calls and the entry takes at least a page, so this is for the few
+    /// entries that matter most: a master key, a signing key. Reading,
+    /// matching and deriving work as for any entry. What is sealed is
+    /// the value's own bytes; [`Sealed`] has the detail and the limits.
+    ///
+    /// # Errors
+    ///
+    /// Storing the entry fails with [`Error::SealUnsupported`] where
+    /// the platform cannot take access away from memory, and with
+    /// [`Error::SealFailed`] if the operating system refuses. On
+    /// Windows a sealed page is not locked in RAM, so a
+    /// [strict](VaultBuilder::strict) vault refuses a sealed entry
+    /// there.
+    ///
+    /// ```
+    /// use vault_lib::{Error, Vault};
+    ///
+    /// let vault = Vault::new();
+    /// match vault.entry("root.key").sealed().insert(vec![0x42u8; 32]) {
+    ///     Ok(()) => {
+    ///         let first = vault.with("root.key", |key: &[u8]| key[0])?;
+    ///         assert_eq!(first, 0x42);
+    ///     }
+    ///     // A platform that cannot seal says so and stores nothing.
+    ///     Err(Error::SealUnsupported) => assert!(!vault.contains("root.key")),
+    ///     Err(other) => return Err(other),
+    /// }
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn sealed(mut self) -> Self {
+        self.keep = Keep::Sealed;
+        self
+    }
+
+    /// Keep the entry's secret encrypted under the vault's
+    /// [cipher](VaultBuilder::cipher), and decrypt it only for the
+    /// length of a read, as an [`Encrypted`](crate::Encrypted) secret
+    /// is. Text and bytes only.
+    ///
+    /// Between reads the memory holds ciphertext, so a dump or a scan
+    /// of the process finds nothing to use without the cipher's key.
+    /// Each read is one pass of the cipher. A [`Guard`] from
+    /// [`Vault::get`] holds a decrypted copy of its own, wiped when it
+    /// is dropped.
+    ///
+    /// An entry is sealed or encrypted, not both: the option asked for
+    /// last is the one used.
+    ///
+    /// # Errors
+    ///
+    /// Storing the entry fails with [`Error::NoCipher`] if the vault
+    /// was not given a cipher, [`Error::NotBytes`] if the secret is not
+    /// text or bytes, and [`Error::Cipher`] if the cipher fails.
+    ///
+    /// ```
+    /// use vault_lib::{Error, Vault};
+    ///
+    /// // A vault with no cipher cannot encrypt.
+    /// let vault = Vault::new();
+    /// let stored = vault.entry("card.number").encrypted().insert("4111 1111 1111 1111");
+    /// assert_eq!(stored, Err(Error::NoCipher));
+    /// ```
+    ///
+    /// [`VaultBuilder::cipher`] shows a vault with a cipher.
+    pub fn encrypted(mut self) -> Self {
+        self.keep = Keep::Encrypted;
+        self
+    }
+
     /// Replace an entry of the same name instead of failing. Readers of
     /// the old value finish with the old value.
     ///
@@ -1264,7 +1469,8 @@ impl EntryBuilder<'_> {
     /// # Ok::<(), vault_lib::Error>(())
     /// ```
     pub fn insert(self, secret: impl IntoEntry) -> Result<(), Error> {
-        self.put(secret.into_secret()).map(|_| ())
+        let parcel = self.pack(secret)?;
+        self.put(parcel).map(|_| ())
     }
 
     /// Store the secret and remove it when the returned [`Scope`] is
@@ -1286,7 +1492,8 @@ impl EntryBuilder<'_> {
     /// ```
     pub fn scoped(self, secret: impl IntoEntry) -> Result<Scope, Error> {
         let shared = Arc::clone(&self.vault.shared);
-        let entry = self.put(secret.into_secret())?;
+        let parcel = self.pack(secret)?;
+        let entry = self.put(parcel)?;
         Ok(Scope { shared, entry })
     }
 
@@ -1361,10 +1568,7 @@ impl EntryBuilder<'_> {
             // One source is read where it lies.
             [name] => {
                 let (derived, entry) = shared.resolve(name, |entry, pin| {
-                    let view = entry.view.ok_or(Error::NotBytes)?;
-                    shared.peek(entry, pin, |stored| {
-                        kdf.derive(view(stored), label, &mut *out)
-                    })
+                    shared.peek_bytes(entry, pin, |source| kdf.derive(source, label, &mut *out))
                 })?;
                 derived.map_err(|_| Error::Kdf)?;
                 sources.push(entry);
@@ -1377,8 +1581,7 @@ impl EntryBuilder<'_> {
                 let mut total = 0usize;
                 for name in many {
                     let (part, entry) = shared.resolve(name, |entry, pin| {
-                        let view = entry.view.ok_or(Error::NotBytes)?;
-                        shared.peek(entry, pin, |stored| SecretBytes::from(view(stored)))
+                        shared.peek_bytes(entry, pin, |source| SecretBytes::from(source))
                     })?;
                     total = total
                         .saturating_add(part.expose_secret().len())
@@ -1410,16 +1613,114 @@ impl EntryBuilder<'_> {
                 let _ = shared.retire(entry);
             }
         }
-        self.put(key).map(|_| ())
+        let parcel = self.pack(key)?;
+        self.put(parcel).map(|_| ())
     }
 
-    fn put<T>(self, secret: Secret<T>) -> Result<Arc<Entry>, Error>
-    where
-        T: ?Sized + Wipe + Send + Sync + 'static,
-    {
+    /// Bring this entry's secret back from the vault's
+    /// [store](VaultBuilder::store), as [`SecretBytes`], with the
+    /// options chosen so far.
+    ///
+    /// The secret is in the store already, so [`saved`](Self::saved)
+    /// changes nothing here.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoStore`] if the vault has no store, [`Error::Store`]
+    /// if the store failed, [`Error::NotFound`] if it has nothing under
+    /// that name, and otherwise what [`insert`](Self::insert) returns.
+    ///
+    /// ```
+    /// use vault_lib::{Error, SecretBytes, Store, StoreError, Vault};
+    ///
+    /// // Stands in for a keychain or a file: it has one secret.
+    /// struct OneKey;
+    /// impl Store for OneKey {
+    ///     fn save(&self, _: &str, _: &[u8]) -> Result<(), StoreError> {
+    ///         Ok(())
+    ///     }
+    ///     fn load(&self, name: &str) -> Result<Option<SecretBytes>, StoreError> {
+    ///         Ok((name == "root.key").then(|| SecretBytes::from(vec![7u8; 32])))
+    ///     }
+    ///     fn delete(&self, _: &str) -> Result<(), StoreError> {
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let vault = Vault::builder().store(OneKey).build();
+    /// vault.entry("root.key").private().load()?;
+    /// assert_eq!(vault.matches("root.key", [7u8; 32])?, true);
+    /// assert_eq!(vault.entry("other.key").load(), Err(Error::NotFound));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn load(mut self) -> Result<(), Error> {
+        let store = self.vault.shared.store.as_ref().ok_or(Error::NoStore)?;
+        let secret = store
+            .load(self.name)
+            .map_err(|_| Error::Store)?
+            .ok_or(Error::NotFound)?;
+        self.saved = false;
+        let parcel = self.pack(secret)?;
+        self.put(parcel).map(|_| ())
+    }
+
+    /// Put a secret in the form this entry asks for.
+    fn pack<E: IntoEntry>(&self, secret: E) -> Result<Parcel, Error> {
+        let kind = TypeId::of::<E::Value>();
+        let bytes = bytes_of::<E::Value>();
+        let unpack: Unpack = unpack_as::<E::Value>;
+        match self.keep {
+            Keep::Plain => {
+                let secret = secret.into_secret();
+                Ok(Parcel {
+                    protection: secret.protection(),
+                    stored: Box::new(secret),
+                    kind,
+                    bytes,
+                    unpack,
+                })
+            }
+            Keep::Sealed => {
+                let sealed = secret.into_sealed()?;
+                Ok(Parcel {
+                    protection: sealed.protection(),
+                    stored: Box::new(sealed),
+                    kind,
+                    bytes,
+                    unpack,
+                })
+            }
+            Keep::Encrypted => {
+                // Into protected memory first, so that whatever is
+                // refused below is wiped on the way out.
+                let secret = secret.into_secret();
+                let protection = secret.protection();
+                let which = bytes.ok_or(Error::NotBytes)?;
+                let cipher = self.vault.shared.cipher.clone().ok_or(Error::NoCipher)?;
+                let plain = keep::into_bytes(which, Box::new(secret))?;
+                Ok(Parcel {
+                    // The memory each read decrypts into is of the same
+                    // kind as the memory the secret came in.
+                    protection,
+                    stored: Box::new(Coded::new(plain, which, cipher)?),
+                    kind,
+                    bytes,
+                    unpack,
+                })
+            }
+        }
+    }
+
+    fn put(self, parcel: Parcel) -> Result<Arc<Entry>, Error> {
         let shared = &self.vault.shared;
         let name = self.name;
-        let protection = secret.protection();
+        let Parcel {
+            stored,
+            kind,
+            bytes,
+            unpack,
+            protection,
+        } = parcel;
         if !protection.locked {
             if shared.strict {
                 shared.emit(EventKind::StrictRefused, name);
@@ -1429,33 +1730,42 @@ impl EntryBuilder<'_> {
                     Error::LockUnsupported
                 });
             }
-            if Protection::supported().locked {
+            // Where sealing a page is what unlocks it, a sealed entry
+            // that is not locked is as asked for, not a failed lock.
+            let by_design = self.keep == Keep::Sealed && !SEAL_KEEPS_LOCK;
+            if Protection::supported().locked && !by_design {
                 shared.emit(EventKind::LockFailed, name);
             }
         }
-        let view = view_of::<T>();
         let taken = |held: &Arc<Entry>| held.gate.is_open() && !shared.is_expired(held);
         if !self.replace && shared.lookup(name).is_some_and(|held| taken(&held)) {
             return Err(Error::AlreadyExists);
         }
-        let stored: Stored = Box::new(secret);
         let saver = if self.saved {
             let store = shared.store.as_ref().ok_or(Error::NoStore)?;
-            Some((store, view.ok_or(Error::NotBytes)?))
+            Some((store, bytes.ok_or(Error::NotBytes)?))
         } else {
             None
         };
-        if let (Some((store, view)), true) = (&saver, self.replace) {
+        if let (Some((store, which)), true) = (&saver, self.replace) {
             // Replacing cannot fail on the name, so the store goes first
             // and a failed save leaves the old entry in place.
-            store.save(name, view(&stored)).map_err(|_| Error::Store)?;
+            keep::with_bytes(*which, &stored, |plain| store.save(name, plain))?
+                .map_err(|_| Error::Store)?;
         }
         let deadline = self.ttl.map(|ttl| shared.clock.now().saturating_add(ttl));
         let entry = Arc::new(Entry {
             name: Arc::from(name),
             gate: Gate::new(stored),
-            kind: TypeId::of::<T>(),
-            view,
+            kind,
+            bytes,
+            keep: self.keep,
+            view: match (self.keep, bytes) {
+                (Keep::Plain, Some(Bytes::Text)) => Some(view_text as View),
+                (Keep::Plain, Some(Bytes::Raw)) => Some(view_raw as View),
+                _ => None,
+            },
+            unpack,
             private: self.private,
             once: self.once,
             used: AtomicBool::new(false),
@@ -1474,15 +1784,22 @@ impl EntryBuilder<'_> {
         if let Some(old) = old {
             let _ = old.gate.close(&shared.readers);
         }
-        if let (Some((store, view)), false) = (&saver, self.replace) {
+        if let (Some((store, which)), false) = (&saver, self.replace) {
             // The name is ours now, so nothing else is written to the
             // store under it by a call that then loses the name.
             let saved = entry.gate.read(&shared.readers, hint(), |stored| {
-                store.save(name, view(stored))
+                keep::with_bytes(*which, stored, |plain| store.save(name, plain))
             });
-            if matches!(saved, Some(Err(_))) {
-                let _ = shared.retire(&entry);
-                return Err(Error::Store);
+            match saved {
+                Some(Ok(Ok(()))) | None => {}
+                Some(Ok(Err(_))) => {
+                    let _ = shared.retire(&entry);
+                    return Err(Error::Store);
+                }
+                Some(Err(error)) => {
+                    let _ = shared.retire(&entry);
+                    return Err(error);
+                }
             }
         }
         Ok(entry)
@@ -1538,14 +1855,48 @@ pub trait IntoEntry: private::Entrant {
     /// Move the value into protected memory.
     #[doc(hidden)]
     fn into_secret(self) -> Secret<Self::Value>;
+
+    /// Move the value into sealed memory.
+    #[doc(hidden)]
+    fn into_sealed(self) -> Result<Sealed<Self::Value>, Error>;
 }
 
-impl<T: ?Sized + Wipe + Send + Sync + 'static> private::Entrant for Secret<T> {}
-impl<T: ?Sized + Wipe + Send + Sync + 'static> IntoEntry for Secret<T> {
+impl<T: Wipe + Send + Sync + 'static> private::Entrant for Secret<T> {}
+impl<T: Wipe + Send + Sync + 'static> IntoEntry for Secret<T> {
     type Value = T;
 
     fn into_secret(self) -> Secret<T> {
         self
+    }
+
+    fn into_sealed(self) -> Result<Sealed<T>, Error> {
+        Sealed::from_secret(self)
+    }
+}
+
+impl<T: Wipe + Send + Sync + 'static> private::Entrant for Secret<[T]> {}
+impl<T: Wipe + Send + Sync + 'static> IntoEntry for Secret<[T]> {
+    type Value = [T];
+
+    fn into_secret(self) -> Secret<[T]> {
+        self
+    }
+
+    fn into_sealed(self) -> Result<Sealed<[T]>, Error> {
+        Sealed::from_secret_slice(self)
+    }
+}
+
+impl private::Entrant for Secret<str> {}
+impl IntoEntry for Secret<str> {
+    type Value = str;
+
+    fn into_secret(self) -> Secret<str> {
+        self
+    }
+
+    fn into_sealed(self) -> Result<Sealed<str>, Error> {
+        Sealed::from_secret_str(self)
     }
 }
 
@@ -1557,6 +1908,10 @@ macro_rules! entry_from {
 
             fn into_secret(self) -> Secret<$value> {
                 Secret::from(self)
+            }
+
+            fn into_sealed(self) -> Result<Sealed<$value>, Error> {
+                Sealed::new(self)
             }
         }
     )*};
@@ -1578,6 +1933,10 @@ impl<const N: usize> IntoEntry for &[u8; N] {
     fn into_secret(self) -> SecretBytes {
         Secret::from(self.as_slice())
     }
+
+    fn into_sealed(self) -> Result<Sealed<[u8]>, Error> {
+        Sealed::new(self.as_slice())
+    }
 }
 
 impl<const N: usize> private::Entrant for [u8; N] {}
@@ -1589,6 +1948,13 @@ impl<const N: usize> IntoEntry for [u8; N] {
         // The array came by value, so this copy is ours to clear.
         wipe_bytes(&mut self);
         secret
+    }
+
+    fn into_sealed(mut self) -> Result<Sealed<[u8]>, Error> {
+        let sealed = Sealed::new(self.as_slice());
+        // The array came by value, so this copy is ours to clear.
+        wipe_bytes(&mut self);
+        sealed
     }
 }
 
@@ -1669,9 +2035,12 @@ impl<const N: usize> private::Names for [&str; N] {
 
 /// How a [`Guard`] keeps its secret alive.
 enum Hold {
-    /// Announced as a reader of an entry still in the vault.
+    /// Announced as a reader of an entry still in the vault. If the
+    /// entry is sealed, also counted in as a reader of the sealed
+    /// secret, which keeps its pages open.
     Ticket(Option<Ticket>),
-    /// The secret itself, moved out of a one-time entry.
+    /// A plain secret of the guard's own: moved out of a one-time
+    /// entry, or decrypted from an encrypted one.
     Owned(Stored),
 }
 
@@ -1707,14 +2076,48 @@ impl<T: ?Sized + Wipe + 'static> ExposeSecret<T> for Guard<'_, T> {
         };
         let stored = match &self.hold {
             Hold::Owned(stored) => stored,
-            // SAFETY: the guard holds the ticket until it is dropped,
-            // and the reference does not outlive the guard.
-            Hold::Ticket(_) => unsafe { entry.gate.value() },
+            Hold::Ticket(_) => {
+                // SAFETY: the guard holds the ticket until it is
+                // dropped, and the reference does not outlive the guard.
+                let stored = unsafe { entry.gate.value() };
+                if entry.keep == Keep::Sealed {
+                    return unsealed::<T>(stored);
+                }
+                stored
+            }
         };
         match stored.downcast_ref::<Secret<T>>() {
             Some(secret) => secret.expose_secret(),
             None => broken_guard(),
         }
+    }
+}
+
+/// The value of a sealed entry, for a guard that is counted in as one
+/// of its readers.
+#[cold]
+fn unsealed<T: ?Sized + Wipe + 'static>(stored: &Stored) -> &T {
+    let sealed = stored.downcast_ref::<Sealed<T>>();
+    // SAFETY: a guard with a ticket for a sealed entry was counted in
+    // as a reader of the sealed secret when it was made and is counted
+    // out when it is dropped, and the reference does not outlive it.
+    match sealed.and_then(|sealed| unsafe { sealed.peek() }) {
+        Some(value) => value,
+        None => broken_guard(),
+    }
+}
+
+/// Count a guard out as a reader of a sealed entry. Before the ticket
+/// goes back, which is what keeps the sealed secret from being dropped
+/// meanwhile.
+#[cold]
+fn reseal<T: ?Sized + Wipe + 'static>(entry: &Entry) {
+    // SAFETY: the caller still holds its ticket.
+    let stored = unsafe { entry.gate.value() };
+    if let Some(sealed) = stored.downcast_ref::<Sealed<T>>() {
+        // SAFETY: the guard was counted in when it was made, leaves
+        // once, here, and hands out no reference that outlives it.
+        unsafe { sealed.leave() };
     }
 }
 
@@ -1728,6 +2131,9 @@ impl<T: ?Sized + Wipe + 'static> Drop for Guard<'_, T> {
             Held::Found(found) => {
                 if let Some(entry) = found.take() {
                     if let Some(ticket) = ticket {
+                        if entry.keep == Keep::Sealed {
+                            reseal::<T>(&entry);
+                        }
                         entry.gate.leave(&self.shared.readers, ticket);
                     }
                     self.shared.remember(entry);
@@ -1735,6 +2141,9 @@ impl<T: ?Sized + Wipe + 'static> Drop for Guard<'_, T> {
             }
             Held::Lent(entry) => {
                 if let Some(ticket) = ticket {
+                    if entry.keep == Keep::Sealed {
+                        reseal::<T>(entry);
+                    }
                     entry.gate.leave(&self.shared.readers, ticket);
                 }
             }

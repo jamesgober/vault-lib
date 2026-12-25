@@ -56,43 +56,93 @@ impl<T: ?Sized + Wipe> SealBox<T> {
         })
     }
 
+    /// Count a reader in, opening the pages for reading if it is the
+    /// first. `false` if the system would not open them; no reader is
+    /// counted then.
+    ///
+    /// A reader that got `true` must call [`leave`](Self::leave) once.
+    pub(crate) fn enter(&self) -> bool {
+        let Some(inner) = self.inner.as_ref() else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: opening the pages for reading forbids nothing a
+        // reader does, and writers need `&mut self`.
+        if state.readers == 0 && !unsafe { inner.set_access(Access::Read) } {
+            return false;
+        }
+        state.readers += 1;
+        true
+    }
+
+    /// Count a reader out, and close the pages behind the last one.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have been counted in by an [`enter`](Self::enter)
+    /// that returned `true`, must not have left already, and must not
+    /// use a reference from [`peek`](Self::peek) afterwards.
+    pub(crate) unsafe fn leave(&self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.readers -= 1;
+        if state.readers == 0 {
+            // SAFETY: the count is zero and the lock is held, so no
+            // read is going on and none can start until the pages have
+            // been opened again.
+            state.left_open = !unsafe { inner.set_access(Access::None) };
+        }
+    }
+
+    /// The value, for a reader that is counted in.
+    ///
+    /// # Safety
+    ///
+    /// The caller must be between an [`enter`](Self::enter) that
+    /// returned `true` and its [`leave`](Self::leave), and the reference
+    /// must not be used after that `leave`.
+    pub(crate) unsafe fn peek(&self) -> Option<&T> {
+        self.inner.as_ref().map(SecureBox::get)
+    }
+
     /// Open the pages for reading, run `f` on the value, and close them
     /// again once no read is going on. `None` if the system would not
     /// open them.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
-        /// Counts the reader out, and closes the pages behind the last.
-        struct Leave<'a, T: ?Sized + Wipe> {
-            state: &'a Mutex<State>,
-            inner: &'a SecureBox<T>,
-        }
+        /// Counts the reader out, however the read ends.
+        struct Leave<'a, T: ?Sized + Wipe>(&'a SealBox<T>);
         impl<T: ?Sized + Wipe> Drop for Leave<'_, T> {
             fn drop(&mut self) {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.readers -= 1;
-                if state.readers == 0 {
-                    // SAFETY: the count is zero and the lock is held, so
-                    // no read is going on and none can start until the
-                    // pages have been opened again.
-                    state.left_open = !unsafe { self.inner.set_access(Access::None) };
-                }
+                // SAFETY: made only after `enter` returned `true`, and
+                // the value is not used once this has run.
+                unsafe { self.0.leave() };
             }
         }
 
-        let inner = self.inner.as_ref()?;
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            // SAFETY: opening the pages for reading forbids nothing a
-            // reader does, and writers need `&mut self`.
-            if state.readers == 0 && !unsafe { inner.set_access(Access::Read) } {
-                return None;
-            }
-            state.readers += 1;
+        if !self.enter() {
+            return None;
         }
-        let _leave = Leave {
-            state: &self.state,
-            inner,
-        };
-        Some(f(inner.get()))
+        let leave = Leave(self);
+        // SAFETY: this reader is counted in until `leave` is dropped,
+        // which is after `f` returns.
+        let value = unsafe { leave.0.peek() }?;
+        Some(f(value))
+    }
+
+    /// Open the pages for good and give the storage back as it was
+    /// before it was sealed. `None` if the system would not open them;
+    /// the value is then dropped as a sealed one is.
+    pub(crate) fn into_inner(mut self) -> Option<SecureBox<T>> {
+        let inner = self.inner.take()?;
+        if inner.reopen() {
+            return Some(inner);
+        }
+        // Put it back for `drop`, which knows what to do with pages
+        // that will not open.
+        self.inner = Some(inner);
+        None
     }
 
     /// Open the pages for writing, run `f` on the value, and close them

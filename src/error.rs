@@ -51,6 +51,8 @@ pub enum Error {
     NoStore,
     /// The vault has no key derivation function to derive with.
     NoKdf,
+    /// The vault has no cipher to keep an encrypted entry under.
+    NoCipher,
     /// A sealed secret was asked for, and this platform or build cannot
     /// take access away from memory.
     SealUnsupported,
@@ -85,6 +87,7 @@ impl Error {
             Self::Store => "store",
             Self::NoStore => "no_store",
             Self::NoKdf => "no_kdf",
+            Self::NoCipher => "no_cipher",
             Self::SealUnsupported => "seal_unsupported",
             Self::SealFailed => "seal_failed",
             Self::Cipher => "cipher",
@@ -109,6 +112,7 @@ impl fmt::Display for Error {
             Self::Store => "the secret store failed",
             Self::NoStore => "the vault has no store",
             Self::NoKdf => "the vault has no key derivation function",
+            Self::NoCipher => "the vault has no cipher",
             Self::SealUnsupported => "sealing memory is not available on this platform or build",
             Self::SealFailed => "the operating system refused to change the memory's access",
             Self::Cipher => "the cipher failed",
@@ -142,6 +146,7 @@ mod tests {
             Error::Store,
             Error::NoStore,
             Error::NoKdf,
+            Error::NoCipher,
             Error::SealUnsupported,
             Error::SealFailed,
             Error::Cipher,

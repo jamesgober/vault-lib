@@ -129,7 +129,7 @@ fn main() -> Result<(), Error> {
 | | `Secret` | `Sealed` | `Encrypted` |
 |---|---|---|---|
 | Between reads | readable by anything that has the address | no access: a stray read stops the process | ciphertext |
-| A read costs | a pointer dereference | two system calls, about 1.6 µs | one pass of your cipher, about 0.9 µs for 32 bytes |
+| A read costs | a pointer dereference | two system calls, about 2.6 µs | one pass of your cipher, about 1.1 µs for 32 bytes |
 | Memory | 16 bytes and up, in shared pages | a page of its own and two guard pages | the secret twice, plus nonce and tag |
 | Needs | nothing | Linux, Android, an Apple system or Windows | a cipher you supply |
 
@@ -142,7 +142,8 @@ not all of it.
 ## The vault
 
 A `Vault` keeps secrets by name, so the rest of a program asks for "the database password" and
-does not carry it around. Every entry is a `Secret`, with everything above, plus a lifetime.
+does not carry it around. An entry is a `Secret`, with everything above, plus a lifetime, and the
+few that warrant it can be kept sealed or encrypted.
 
 ```rust
 use std::time::Duration;
@@ -205,6 +206,33 @@ vault.derive("cookie.key", "master.key", "cookie signing v1", 32)?;
 vault.derive("csrf.key", "master.key", "csrf tokens v1", 32)?;
 ```
 
+**Sealed and encrypted entries.** One word on an entry keeps it the way `Sealed` or `Encrypted`
+would, and nothing else about using it changes: it is read, matched and derived from like any
+other. Sealing needs nothing from you. Encrypting needs a cipher, given to the vault once with
+`Vault::builder().cipher(...)`.
+
+```rust
+use vault_lib::{Error, Vault};
+
+fn main() -> Result<(), Error> {
+    let vault = Vault::new();
+    // No access to its pages except while it is being read.
+    match vault.entry("root.key").sealed().private().insert(vec![0x42u8; 32]) {
+        Ok(()) => assert!(vault.matches("root.key", [0x42u8; 32])?),
+        // Not every platform can take access away from memory.
+        Err(Error::SealUnsupported) => {}
+        Err(other) => return Err(other),
+    }
+    Ok(())
+}
+```
+
+```rust,ignore
+let vault = Vault::builder().cipher(my_cipher).build();
+// Ciphertext in memory except for the length of a read.
+vault.entry("card.number").encrypted().insert("4111 1111 1111 1111")?;
+```
+
 **Threads.** A vault is `Send + Sync` and cloning it gives another handle to the same entries.
 Reading takes no lock on the secret and, once a thread has read a name, writes to no memory that
 another reader writes to, so reads do not slow down as threads are added. Removing or replacing an
@@ -239,8 +267,9 @@ I would rather you know what this does not do.
 - **The comparison is written in Rust.** It has no data-dependent exit and the compiler is kept
   from adding one, which is common practice and not a proof.
 - **A sealed secret is open while it is read,** to every thread in the process, and stays open
-  until the last of several readers is done. On Windows it is not locked in RAM while sealed,
-  because a page with no access cannot be; see the
+  until the last of several readers is done. A guard borrowed from a sealed vault entry counts as
+  a reader for as long as it lives. On Windows a sealed secret is not locked in RAM, because a
+  page with no access cannot be; see the
   [platform notes](./docs/PLATFORM-NOTES.md#sealed-secrets).
 - **An encrypted secret's key is in the same process.** It is ciphertext to something that reads
   part of your memory and plaintext to something that reads all of it. The cipher is yours to
@@ -329,6 +358,8 @@ wrap it: `Secret::from(Zeroized(their_key))`.
   value; `Serialize` only for types that opt in.
 - **A vault of named secrets** - one-time, timed, scoped and saved entries; private entries;
   timing-safe `matches`; rotation with `replace`.
+- **Sealed and encrypted entries** - one option keeps a vault entry in pages with no access, or
+  as ciphertext, between reads.
 - **Derived keys** - named keys derived from private entries and a label through the `Kdf` trait,
   with HKDF from `crypt-io` behind a feature.
 - **Reads that scale** - no lock on the secret and no shared writes between readers; removal
@@ -362,17 +393,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-vault-lib = "0.2"
+vault-lib = "0.3"
 
 # With optional features:
-vault-lib = { version = "0.2", features = [
+vault-lib = { version = "0.3", features = [
     "serde",      # Deserialize for secrets; Serialize for types that opt in
     "zeroize",    # Zeroize for Secret, and Zeroized<T> for Zeroize-only types
     "crypt-io",   # HKDF for the vault's derived keys (needs Rust 1.85)
 ] }
 
 # Without std: no vault and no operating-system protection, still redacted and wiped
-vault-lib = { version = "0.2", default-features = false }
+vault-lib = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start
@@ -420,11 +451,10 @@ fn main() {
 ## Status
 
 The single secret, the sealed and encrypted secrets and the vault are all here and tested. 0.2
-made the vault shorter to use: text and bytes go in as they are, and a key is derived in one
-short call. Before 1.0 I still want sealed and encrypted entries in the vault, a secret buffer
-that can grow, and fork exclusion for types of your own, and then time in real use. 0.x releases
-may change the API; every change is listed in the [changelog](./CHANGELOG.md) with how to move
-over.
+made the vault shorter to use, and 0.3 lets a vault entry be kept sealed or encrypted. Before 1.0
+I still want a secret buffer that can grow and fork exclusion for types of your own, and then
+time in real use. 0.x releases may change the API; every change is listed in the
+[changelog](./CHANGELOG.md) with how to move over.
 
 ## Performance
 
@@ -437,9 +467,11 @@ system calls.
 The two opt-in containers are slower by design: a read of a `Sealed` secret takes about 2.6 µs
 and of an `Encrypted` one about 1.1 µs for 32 bytes with ChaCha20-Poly1305.
 
-Reading a key from the vault takes 31 ns by name and 17 ns through a handle on one thread, next
-to 24 ns for a `RwLock<HashMap>`. With eight threads reading the same key it takes 37 ns by name
-and 16 ns through a handle, where a `RwLock<HashMap>` takes 343 ns and a `Mutex<HashMap>` 961 ns.
+Reading a key from the vault takes 28 ns by name and 15 ns through a handle on one thread, next
+to 21 ns for a `RwLock<HashMap>`. With eight threads reading the same key it takes 38 ns by name
+and 17 ns through a handle, where a `RwLock<HashMap>` takes 411 ns and a `Mutex<HashMap>` 1.08 µs.
+A sealed vault entry reads in about 2 µs and an encrypted one in about 1 µs, the same as the
+containers on their own.
 A quiet machine gives lower figures in the same order. The full tables and the method are in
 [docs/PERFORMANCE.md](./docs/PERFORMANCE.md).
 

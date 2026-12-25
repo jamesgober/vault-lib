@@ -532,6 +532,36 @@ pub(crate) unsafe fn protect(chunk: u32, access: Access) -> bool {
     }
 }
 
+/// Give the pages a block has to itself full access again, and lock
+/// them again if taking access away undid the lock.
+///
+/// `false` if the block shares its chunk or the system would not open
+/// the pages. A lock that cannot be had back is reported by
+/// [`protection`] from then on.
+///
+/// # Safety
+///
+/// `chunk` must be the chunk of a live block the caller owns.
+pub(crate) unsafe fn reopen(chunk: u32) -> bool {
+    // SAFETY: the caller owns the block, and full access forbids
+    // nothing.
+    if !unsafe { protect(chunk, Access::ReadWrite) } {
+        return false;
+    }
+    if !sys::SEAL_KEEPS_LOCK {
+        with(|inner| {
+            if let Some(Some(found)) = inner.chunks.get_mut(chunk as usize) {
+                if found.locked {
+                    // SAFETY: the range is the data of a live mapping,
+                    // committed and readable again.
+                    found.locked = unsafe { sys::lock(found.map.data, found.map.data_len) };
+                }
+            }
+        });
+    }
+    true
+}
+
 /// What the operating system did for the chunk a block lives in.
 pub(crate) fn protection(chunk: u32) -> Protection {
     with(|inner| {

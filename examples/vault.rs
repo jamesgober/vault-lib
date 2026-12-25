@@ -82,6 +82,17 @@ fn main() -> Result<(), Error> {
     })??;
     println!("  two labels, two keys: {differ}");
 
+    println!("a sealed entry:");
+    // Alone in pages with no access, except while it is being read.
+    match vault.entry("root.key").sealed().insert(vec![0x17u8; 32]) {
+        Ok(()) => {
+            let first = vault.with("root.key", |key: &[u8]| key[0])?;
+            println!("  read like any other: first byte {first:#04x}");
+        }
+        Err(Error::SealUnsupported) => println!("  this platform cannot seal memory"),
+        Err(other) => return Err(other),
+    }
+
     println!("a scoped entry:");
     {
         let _scope = vault.scoped("request.token", "abc")?;

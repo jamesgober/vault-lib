@@ -17,7 +17,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use vault_lib::{Clock, Error, ExposeSecret, Secret, SecretString, Vault};
+use vault_lib::{
+    Cipher, CipherError, Clock, Error, ExposeSecret, Sealed, Secret, SecretString, Vault,
+};
+
+/// Not a cipher: it only makes what is kept differ from what was given.
+struct Flip;
+
+impl Cipher for Flip {
+    fn overhead(&self) -> usize {
+        0
+    }
+
+    fn seal(&self, plain: &[u8], sealed: &mut [u8]) -> Result<(), CipherError> {
+        for (to, from) in sealed.iter_mut().zip(plain) {
+            *to = !from;
+        }
+        Ok(())
+    }
+
+    fn open(&self, sealed: &[u8], plain: &mut [u8]) -> Result<(), CipherError> {
+        self.seal(sealed, plain)
+    }
+}
 
 #[derive(Clone, Default)]
 struct TestClock(Arc<AtomicU64>);
@@ -63,6 +85,8 @@ struct Model {
 struct World {
     vault: Vault,
     clock: TestClock,
+    /// Whether this platform can keep an entry sealed.
+    sealing: bool,
     model: HashMap<&'static str, Model>,
 }
 
@@ -71,10 +95,11 @@ const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
 impl World {
     fn new() -> Self {
         let clock = TestClock::default();
-        let vault = Vault::builder().clock(clock.clone()).build();
+        let vault = Vault::builder().clock(clock.clone()).cipher(Flip).build();
         Self {
             vault,
             clock,
+            sealing: Sealed::new([0u8; 4]).is_ok(),
             model: HashMap::new(),
         }
     }
@@ -127,7 +152,15 @@ impl World {
                 };
                 let number = random.below(1000);
                 let as_text = !random.chance(6);
+                // The rules are the same however the entry is kept.
+                let form = random.below(3);
                 let mut builder = self.vault.entry(name);
+                if form == 1 && self.sealing {
+                    builder = builder.sealed();
+                }
+                if form == 2 && as_text {
+                    builder = builder.encrypted();
+                }
                 if once {
                     builder = builder.once();
                 }

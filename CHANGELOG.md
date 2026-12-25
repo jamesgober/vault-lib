@@ -11,6 +11,46 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+A vault entry can be kept sealed or encrypted. One option on the entry does it, and reading,
+matching, deriving, lifetimes, private entries, saving and events work as they do for any entry.
+
+### Added
+
+- `EntryBuilder::sealed`: keep the entry's secret alone in pages that have no access between
+  reads, as `Sealed` does. Any type.
+- `EntryBuilder::encrypted`: keep the entry's secret as ciphertext and decrypt it only for the
+  length of a read, as `Encrypted` does. Text and bytes.
+- `VaultBuilder::cipher`: the cipher encrypted entries are kept under. The crate still has no
+  cipher of its own.
+- `Error::NoCipher` (`no_cipher`): an encrypted entry in a vault that has no cipher.
+- `EntryBuilder::load`: bring a saved secret back from the store with the entry's options, so
+  it can come back sealed, encrypted, private or with a time limit. `Vault::load` is the same
+  as `vault.entry(name).replace().load()`.
+- `Cipher` is implemented for `&C`, `Box<C>` and `Arc<C>`, so one cipher can serve several
+  `Encrypted` secrets.
+
+### Changed
+
+- `IntoEntry` is implemented for `Secret<T>` of a sized `T`, for `Secret<[T]>` and for
+  `Secret<str>`, in place of one implementation for every `Secret<T>`. The same secrets are
+  accepted. Only a generic function that passed on a `Secret<T>` with `T: ?Sized` needs a
+  change: bound it on `impl IntoEntry`.
+- `Error::NotBytes` is also returned for an encrypted entry that is not text or bytes, and
+  `Error::SealUnsupported`, `Error::SealFailed` and `Error::Cipher` can now come from the vault.
+
+### Notes
+
+- A secret that is already stored moves into a sealed entry without a copy staying behind: its
+  bytes go to pages of their own and the memory they left is zeroed.
+- A guard on a sealed entry keeps its pages open for as long as it lives. A guard on an
+  encrypted entry holds a decrypted copy of its own, wiped when it is dropped. `with` keeps the
+  exposure shortest for both.
+- A strict vault refuses a sealed entry on Windows, where a sealed page is not locked in RAM.
+- The store of a saved entry is handed the secret's own bytes whichever way the entry is kept.
+- The read path of a plain entry is unchanged; the vault benchmark was run again to check.
+
 ## [0.2.0] - 2026-12-25
 
 The vault is shorter to use. Text and bytes go in as they are, the key derivation function is
@@ -156,6 +196,7 @@ secrets that warrant them, and a vault of named secrets for many threads.
 - The vault compares tokens and keys. It does not check passwords: store a password hash and
   let the hashing function compare.
 
-[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jamesgober/vault-lib/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/jamesgober/vault-lib/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/jamesgober/vault-lib/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/jamesgober/vault-lib/releases/tag/v0.1.0

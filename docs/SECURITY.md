@@ -28,8 +28,8 @@ report, a worker process inherits credentials it never needed. `vault-lib` close
 | Written to a crash dump | The storage is left out of dumps on Linux, Android and Windows. |
 | Inherited by a forked child | Plain data is hidden from children on Linux, Android and Apple systems. |
 | Reached by a buffer overrun | Each mapping sits between pages that cannot be read or written. |
-| Read through a stray pointer | A `Sealed` secret's pages have no access between reads. Touching them stops the process. |
-| Read out of a partial copy of memory | An `Encrypted` secret is ciphertext except for the length of a read. |
+| Read through a stray pointer | A `Sealed` secret's pages have no access between reads. Touching them stops the process. A vault entry can be kept the same way. |
+| Read out of a partial copy of memory | An `Encrypted` secret is ciphertext except for the length of a read. A vault entry can be kept the same way. |
 | Passed around a program | A `Vault` holds it by name; code asks for it where it is used. |
 | Kept after it is needed | Vault entries can be one-time, timed or scoped, and are wiped when they end. |
 | A master key read back out | A private vault entry can be matched against and derived from, never fetched. |

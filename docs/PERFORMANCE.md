@@ -5,10 +5,11 @@ next to the maps one would write without it, and how it was measured.
 
 ## Results
 
-Measured on 2026-12-25 for version 0.2.0, on an x86-64 desktop running Windows 11, with Rust
-1.100.0 and the release profile in `perf/Cargo.toml` (`opt-level = 3`, fat LTO, one codegen unit).
-Each figure is criterion's median. Other machines and systems will give other numbers; the
-comparison between rows is the useful part.
+Measured on 2026-12-25 on an x86-64 desktop running Windows 11, with Rust 1.100.0 and the release
+profile in `perf/Cargo.toml` (`opt-level = 3`, fat LTO, one codegen unit). The single secret and
+the sealed and encrypted secrets were measured on version 0.2.0 and their code has not changed
+since; the vault was measured again on version 0.3.0. Each figure is criterion's median. Other
+machines and systems will give other numbers; the comparison between rows is the useful part.
 
 The machine was busy with other work during this run, with most of its processors in use, so
 every figure is higher than it would be on a quiet machine, the plain rows included. The same
@@ -121,29 +122,32 @@ One thread:
 
 | Case | Time |
 |---|---|
-| `RwLock<HashMap>` by name | 23.9 ns |
-| `Mutex<HashMap>` by name | 23.6 ns |
-| `vault.with(name, ...)` | 31.0 ns |
-| `vault.get(name)`, read, drop the guard | 37.8 ns |
-| `vault.matches(name, candidate)` | 29.6 ns |
-| `handle.with(...)` | 16.9 ns |
-| `handle.get()`, read, drop the guard | 24.5 ns |
-| `handle.with(...)` with an observer counting reads | 23.1 ns |
+| `RwLock<HashMap>` by name | 21.3 ns |
+| `Mutex<HashMap>` by name | 21.7 ns |
+| `vault.with(name, ...)` | 27.5 ns |
+| `vault.get(name)`, read, drop the guard | 35.3 ns |
+| `vault.matches(name, candidate)` | 29.5 ns |
+| `handle.with(...)` | 15.2 ns |
+| `handle.get()`, read, drop the guard | 23.0 ns |
+| `handle.with(...)` with an observer counting reads | 23.6 ns |
+
+These are calls the compiler inlined into the timing loop. In a binary where it did not inline
+`vault.get`, that row came out about 10 ns higher.
 
 Eight threads reading the same key at once, time per read as one thread sees it:
 
 | Case | Time |
 |---|---|
-| `RwLock<HashMap>` by name | 343 ns |
-| `Mutex<HashMap>` by name | 961 ns |
-| `vault.with(name, ...)` | 36.7 ns |
-| `handle.with(...)` | 16.4 ns |
-| `handle.get()`, read, drop the guard | 26.4 ns |
-| `vault.with(name, ...)` while a ninth thread replaces the key in a loop | 104 ns |
+| `RwLock<HashMap>` by name | 411 ns |
+| `Mutex<HashMap>` by name | 1.08 µs |
+| `vault.with(name, ...)` | 38.1 ns |
+| `handle.with(...)` | 16.9 ns |
+| `handle.get()`, read, drop the guard | 24.0 ns |
+| `vault.with(name, ...)` while a ninth thread replaces the key in a loop | 127 ns |
 
 Alone, a vault read by name costs a few nanoseconds more than a map behind a lock, because it
 announces the reader and checks the entry on the way in and out, and a read through a handle
-costs less, because it skips the lookup. With eight threads the maps slow down by 14 and 41
+costs less, because it skips the lookup. With eight threads the maps slow down by 19 and 50
 times, because every reader writes to the lock, and the vault barely moves, because a reader
 writes only to a slot of its own. That is the case the design is for. The last row is the
 worst case for readers: every replacement sends them back to the map, under its shared lock.
@@ -152,15 +156,34 @@ Writing, one thread:
 
 | Case | Time |
 |---|---|
-| `insert` then `remove` | 330 ns |
-| `entry(name).replace().insert(...)` | 356 ns |
-| One-time `insert` then `take` | 399 ns |
+| `insert` then `remove` | 356 ns |
+| `entry(name).replace().insert(...)` | 346 ns |
+| One-time `insert` then `take` | 492 ns |
 
 A write makes a secret, an entry and a map slot, and wipes the old value. It takes the exclusive
 lock of one of sixteen maps, so writers to different names mostly do not meet.
 
 The threaded figures move by tens of percent from run to run on a machine that is doing other
 work; the ratios between rows hold.
+
+### Sealed and encrypted entries
+
+The same 32-byte key in the same vault, kept each of the three ways. The plain column repeats the
+tables above; the cipher is ChaCha20-Poly1305.
+
+| Case | Plain | `sealed()` | `encrypted()` |
+|---|---|---|---|
+| `vault.with(name, ...)` | 27.5 ns | 2.30 µs | 935 ns |
+| `handle.with(...)` | 15.2 ns | 1.94 µs | 956 ns |
+| `vault.get(name)`, read, drop the guard | 35.3 ns | 1.91 µs | 988 ns |
+| `vault.matches(name, candidate)` | 29.5 ns | 1.90 µs | 910 ns |
+| `insert` then `remove` | 356 ns | 9.13 µs | 1.20 µs |
+
+A read of a sealed entry is the two system calls that open and close its pages, and a read of an
+encrypted one is one pass of the cipher; next to those the vault's own share is too small to
+see. These are the costs of `Sealed` and `Encrypted` on their own, listed further up. Plain
+entries cost what they did before the vault could keep entries any other way: the read cases
+were run against the 0.2.0 build, turn and turn about, and came out the same.
 
 ## Costs that are not time
 
@@ -173,8 +196,10 @@ work; the ratios between rows hold.
 - **Rounding.** Blocks are multiples of 16 bytes.
 - **A sealed secret.** At least one page of its own plus two guard pages of address space, and a
   mapping of its own against the system's limit on mappings. A handful of keys, not thousands.
+  The same goes for a sealed vault entry.
 - **An encrypted secret.** The ciphertext with its nonce and tag in ordinary memory, and a block
-  of protected memory the size of the secret to decrypt into.
+  of protected memory the size of the secret to decrypt into. An encrypted vault entry is the
+  same, and a guard on one holds a decrypted copy for as long as it lives.
 - **A vault.** An empty vault is sixteen empty maps and a 4 KiB table of reader slots. An entry is
   its secret plus about a hundred bytes and its name.
 - **What threads remember.** Each thread that reads by name keeps a reference to the last entries
@@ -192,9 +217,10 @@ cargo bench --manifest-path perf/Cargo.toml                 # everything
 cargo bench --manifest-path perf/Cargo.toml --bench perf    # the single secret
 cargo bench --manifest-path perf/Cargo.toml --bench vault   # the vault
 cargo bench --manifest-path perf/Cargo.toml --bench guarded # sealed and encrypted secrets
+cargo bench --manifest-path perf/Cargo.toml --bench entries # sealed and encrypted vault entries
 ```
 
-Each of the three binaries is run on its own, with nothing else being built. The cases run one
+Each of the four binaries is run on its own, with nothing else being built. The cases run one
 after another and none holds more than a few hundred kilobytes; the largest binary peaked at
 11 MiB. Values and
 results pass through `black_box` so the compiler cannot fold the work away. The 8-thread cases

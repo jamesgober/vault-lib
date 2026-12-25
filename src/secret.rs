@@ -452,6 +452,18 @@ impl<T: ?Sized + Wipe> Secret<T> {
     pub fn protection(&self) -> Protection {
         self.inner.protection()
     }
+
+    /// The storage, for the containers built on it.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_inner(self) -> SecureBox<T> {
+        self.inner
+    }
+
+    /// A secret over storage that already holds its value.
+    #[cfg(feature = "std")]
+    pub(crate) fn from_inner(inner: SecureBox<T>) -> Self {
+        Self { inner }
+    }
 }
 
 impl<T: Wipe> Secret<T> {

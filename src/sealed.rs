@@ -3,8 +3,8 @@
 use core::fmt;
 
 use crate::mem::seal::SealBox;
-use crate::mem::How;
-use crate::secret::IntoSecret;
+use crate::mem::{How, SecureBox};
+use crate::secret::{IntoSecret, Secret};
 use crate::wipe::Wipe;
 use crate::{Error, Protection};
 
@@ -95,12 +95,54 @@ impl<T: ?Sized + Wipe> Sealed<T> {
     /// }
     /// ```
     pub fn new<V: IntoSecret<T>>(value: V) -> Result<Self, Error> {
-        let stored = value.stash(How::ALONE)?;
+        Self::close(value.stash(How::ALONE)?)
+    }
+
+    /// Seal a value that has pages of its own.
+    fn close(stored: SecureBox<T>) -> Result<Self, Error> {
         match SealBox::new(stored) {
             Some(inner) => Ok(Self { inner }),
             None if Protection::supported().guard_pages => Err(Error::SealFailed),
             None => Err(Error::SealUnsupported),
         }
+    }
+
+    /// Open the secret for good: an ordinary [`Secret`] over the same
+    /// memory.
+    pub(crate) fn into_secret(self) -> Result<Secret<T>, Error> {
+        self.inner
+            .into_inner()
+            .map(Secret::from_inner)
+            .ok_or(Error::SealFailed)
+    }
+
+    /// Keep the secret open for reading until [`leave`](Self::leave).
+    /// `false` if the system would not open the pages.
+    pub(crate) fn enter(&self) -> bool {
+        self.inner.enter()
+    }
+
+    /// End what [`enter`](Self::enter) began.
+    ///
+    /// # Safety
+    ///
+    /// Once for each `enter` that returned `true`, and no reference
+    /// from [`peek`](Self::peek) may be used afterwards.
+    pub(crate) unsafe fn leave(&self) {
+        // SAFETY: the caller's contract is the same as the callee's.
+        unsafe { self.inner.leave() }
+    }
+
+    /// The value, between [`enter`](Self::enter) and
+    /// [`leave`](Self::leave).
+    ///
+    /// # Safety
+    ///
+    /// Only after an `enter` that returned `true`, and the reference
+    /// must not be used after the matching `leave`.
+    pub(crate) unsafe fn peek(&self) -> Option<&T> {
+        // SAFETY: the caller's contract is the same as the callee's.
+        unsafe { self.inner.peek() }
     }
 
     /// Open the secret for reading, run `f` on it, and seal it again.
@@ -168,9 +210,98 @@ impl<T: ?Sized + Wipe> Sealed<T> {
     }
 }
 
+impl<T: Wipe> Sealed<T> {
+    /// Seal a secret that is already stored. Its value moves to pages
+    /// of its own and nothing is left where it was.
+    pub(crate) fn from_secret(secret: Secret<T>) -> Result<Self, Error> {
+        Self::close(secret.into_inner().rehome(How::ALONE)?)
+    }
+}
+
+impl<T: Wipe> Sealed<[T]> {
+    /// As [`Sealed::from_secret`], for a slice.
+    pub(crate) fn from_secret_slice(secret: Secret<[T]>) -> Result<Self, Error> {
+        Self::close(secret.into_inner().rehome_slice(How::ALONE)?)
+    }
+}
+
+impl Sealed<str> {
+    /// As [`Sealed::from_secret`], for text.
+    pub(crate) fn from_secret_str(secret: Secret<str>) -> Result<Self, Error> {
+        Self::close(secret.into_inner().rehome_str(How::ALONE)?)
+    }
+}
+
 /// Always prints `[REDACTED]`.
 impl<T: ?Sized + Wipe> fmt::Debug for Sealed<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::secret::{ExposeSecret, ExposeSecretMut, SecretBytes, SecretString};
+    use alloc::vec;
+
+    fn sealing() -> bool {
+        Sealed::new([0u8; 4]).is_ok()
+    }
+
+    #[test]
+    fn test_sealed_from_a_stored_secret_keeps_the_value() {
+        if !sealing() {
+            return;
+        }
+        let key = Sealed::from_secret(Secret::from([7u8; 32])).unwrap();
+        assert_eq!(key.with(|key| *key), Ok([7u8; 32]));
+        assert!(key.is_sealed());
+        let text = Sealed::from_secret_str(SecretString::from("hunter2")).unwrap();
+        assert_eq!(text.with(str::len), Ok(7));
+        let bytes = Sealed::from_secret_slice(SecretBytes::from(vec![1u8, 2, 3])).unwrap();
+        assert_eq!(bytes.with(<[u8]>::to_vec), Ok(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn test_sealed_into_secret_opens_it_for_good() {
+        if !sealing() {
+            return;
+        }
+        let plain = Secret::from([7u8; 32]);
+        let locked = plain.protection().locked;
+        let sealed = Sealed::from_secret(plain).unwrap();
+        let mut back = sealed.into_secret().unwrap();
+        assert_eq!(back.expose_secret(), &[7u8; 32]);
+        // Readable and writable again, with no read going on.
+        back.expose_secret_mut()[0] = 9;
+        assert_eq!(back.expose_secret()[0], 9);
+        // A lock that sealing undid is taken again, so the report is
+        // the one a secret in pages of its own gets.
+        let alone = SecureBox::new([0u8; 32], How::ALONE).unwrap();
+        assert_eq!(back.protection().locked, alone.protection().locked);
+        let _ = locked;
+    }
+
+    #[test]
+    fn test_sealed_enter_keeps_it_open_until_leave() {
+        if !sealing() {
+            return;
+        }
+        let key = Sealed::new([5u8; 16]).unwrap();
+        assert!(key.enter());
+        assert!(!key.is_sealed());
+        // SAFETY: counted in above, and left below after the last use.
+        let value = unsafe { key.peek() }.unwrap();
+        assert_eq!(value, &[5u8; 16]);
+        // A read inside finds the pages open and leaves them open.
+        assert_eq!(key.with(|key| key[0]), Ok(5));
+        assert!(!key.is_sealed());
+        assert_eq!(value[15], 5);
+        // SAFETY: the one `enter` above, and `value` is not used again.
+        unsafe { key.leave() };
+        assert!(key.is_sealed());
     }
 }

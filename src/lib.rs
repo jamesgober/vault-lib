@@ -119,6 +119,10 @@
 //! # Ok::<(), vault_lib::Error>(())
 //! ```
 //!
+//! One more word on an entry, `sealed()` or `encrypted()`, keeps it the
+//! way a `Sealed` or an `Encrypted` secret is kept, and it is read,
+//! matched and derived from like any other entry.
+//!
 //! Reading takes no lock on the secret, and removing an entry never
 //! waits for readers: the secret is wiped as soon as the last reader
 //! already inside has finished. Named keys are derived from private

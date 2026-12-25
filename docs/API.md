@@ -45,6 +45,7 @@
   - [Making a vault](#making-a-vault)
   - [Adding entries](#adding-entries)
   - [Lifetimes](#lifetimes)
+  - [Sealed and encrypted entries](#sealed-and-encrypted-entries)
   - [Reading](#reading)
   - [Private entries](#private-entries)
   - [`matches`](#matches-1)
@@ -472,6 +473,10 @@ pub struct CipherError;
 | `seal` | Encrypt `plain` into `sealed`, which is `overhead()` bytes longer. Called once, when the secret is stored. |
 | `open` | Decrypt `sealed` into `plain`, which is `overhead()` bytes shorter, and fail if it is not what `seal` produced. Called once per read. `plain` is protected memory and all zeros on entry. |
 
+`Cipher` is also implemented for `&C`, `Box<C>` and `Arc<C>`, so one cipher can be shared by
+several `Encrypted` secrets, and a vault takes one for its
+[encrypted entries](#sealed-and-encrypted-entries).
+
 Use an authenticated cipher: ChaCha20-Poly1305, AES-256-GCM. Keep its key in a `Secret`. Decrypt
 straight into `plain`; a cipher that decrypts into a buffer of its own and copies the result
 across leaves a copy of the secret in that buffer.
@@ -569,8 +574,10 @@ A set of named secrets that many threads can use at once. Needs the `std` featur
 `Clone`, `Send` and `Sync`; a clone is another handle to the same entries, and the secrets are
 wiped when the last handle is dropped.
 
-Every entry is a [`Secret<T>`](#secrett), so it is redacted, wiped and stored in protected memory
-like any other. The vault adds a name, a lifetime and rules about who may read it.
+An entry is a [`Secret<T>`](#secrett) unless you ask for more, so it is redacted, wiped and
+stored in protected memory like any other. The vault adds a name, a lifetime and rules about who
+may read it. The few entries that warrant it can be kept
+[sealed or encrypted](#sealed-and-encrypted-entries) instead.
 
 The examples in this section use `?`; each one runs inside a function that returns
 `Result<(), vault_lib::Error>`.
@@ -599,13 +606,14 @@ impl VaultBuilder {
     pub fn observer(self, observer: impl Observer + 'static) -> Self;
     pub fn store(self, store: impl Store + 'static) -> Self;
     pub fn kdf(self, kdf: impl Kdf + 'static) -> Self;
+    pub fn cipher(self, cipher: impl Cipher + 'static) -> Self;
     pub fn strict(self, strict: bool) -> Self;
     pub fn build(self) -> Vault;
 }
 ```
 
-`Vault::new()` is a vault with the system's monotonic clock, no observer, no store and strict mode
-off. It derives keys with HKDF-SHA256 when the `crypt-io` feature is on, and has no key derivation
+`Vault::new()` is a vault with the system's monotonic clock, no observer, no store, no cipher and
+strict mode off. It derives keys with HKDF-SHA256 when the `crypt-io` feature is on, and has no key derivation
 function otherwise. The builder changes any of those:
 
 | Setting | What it does |
@@ -614,6 +622,7 @@ function otherwise. The builder changes any of those:
 | `observer` | The [`Observer`](#observer-event-and-eventkind) told about reads, expiries, failed matches and refused locks. |
 | `store` | The [`Store`](#store) that saved entries are written to. |
 | `kdf` | The [`Kdf`](#kdf-hkdfsha256-and-hkdfsha512) that [`derive`](#derive) uses. |
+| `cipher` | The [`Cipher`](#cipher-and-ciphererror) that [encrypted entries](#sealed-and-encrypted-entries) are kept under. |
 | `strict(true)` | Refuse any secret whose memory is not locked in RAM. |
 
 ```rust
@@ -640,11 +649,14 @@ impl EntryBuilder<'_> {
     pub fn private(self) -> Self;
     pub fn saved(self) -> Self;
     pub fn replace(self) -> Self;
+    pub fn sealed(self) -> Self;
+    pub fn encrypted(self) -> Self;
 
     pub fn insert(self, secret: impl IntoEntry) -> Result<(), Error>;
     pub fn scoped(self, secret: impl IntoEntry) -> Result<Scope, Error>;
     pub fn derive(self, from: impl Sources, label: impl AsRef<[u8]>, len: usize)
         -> Result<(), Error>;
+    pub fn load(self) -> Result<(), Error>;
 }
 ```
 
@@ -664,7 +676,7 @@ with. To keep a fixed-size key as an array, pass `Secret::from([0u8; 32])` and r
 A name is any text, and names are not secret: they appear in events and in `Debug` output.
 
 `insert` adds a secret that lives until it is removed. `entry(name)` starts an entry with options
-and is finished with `insert`, `scoped` or `derive`. The options combine.
+and is finished with `insert`, `scoped`, `derive` or `load`. The options combine.
 
 | Option | Effect |
 |---|---|
@@ -673,6 +685,8 @@ and is finished with `insert`, `scoped` or `derive`. The options combine.
 | `private()` | The entry can never be fetched; see [Private entries](#private-entries). |
 | `saved()` | The secret's bytes are also written to the vault's `Store`. Text and bytes only. |
 | `replace()` | Take the place of an entry of the same name instead of failing. |
+| `sealed()` | Keep the secret in pages that have no access between reads; see [Sealed and encrypted entries](#sealed-and-encrypted-entries). |
+| `encrypted()` | Keep the secret as ciphertext under the vault's cipher. Text and bytes only. |
 
 ```rust
 use std::time::Duration;
@@ -691,6 +705,8 @@ Errors: `AlreadyExists` if the name is taken and `replace()` was not asked for. 
 vault, `LockRefused` or `LockUnsupported` if the secret's memory is not locked. With `saved()`,
 `NoStore` if the vault has none, `NotBytes` if the secret is not text or bytes, and `Store` if the
 store failed, in which case the entry is not added (and with `replace()`, the old entry stays).
+`sealed()` and `encrypted()` have errors of their own, listed
+[below](#sealed-and-encrypted-entries).
 
 Replacing an entry is how a secret is rotated. A reader that is inside the old value finishes
 with the old value; every read that starts afterwards gets the new one, and no reader finds the
@@ -727,6 +743,85 @@ let vault = Vault::new();
 }
 assert!(!vault.contains("request.token"));
 ```
+
+### Sealed and encrypted entries
+
+```rust
+impl EntryBuilder<'_> {
+    pub fn sealed(self) -> Self;
+    pub fn encrypted(self) -> Self;
+}
+
+impl VaultBuilder {
+    pub fn cipher(self, cipher: impl Cipher + 'static) -> Self;
+}
+```
+
+An entry is kept in one of three ways. Reading, matching, deriving, lifetimes, private entries,
+saving and events are the same for all three; what changes is what the memory holds between
+reads and what a read costs.
+
+| | Plain (the default) | `sealed()` | `encrypted()` |
+|---|---|---|---|
+| Between reads | a [`Secret`](#secrett) in protected memory | pages with no access at all, as [`Sealed`](#sealedt) | ciphertext, as [`Encrypted`](#encryptedc) |
+| A read costs | tens of nanoseconds | two system calls | one pass of the cipher |
+| Holds | any type | any type | text and bytes |
+| Needs | nothing | Linux, Android, an Apple system or Windows | `VaultBuilder::cipher` |
+| A [`Guard`](#guard) | borrows the entry | keeps the pages open while it lives | owns a decrypted copy, wiped when it is dropped |
+
+They are for the few entries that matter most: a master key, a signing key. Keep the rest plain.
+An entry is sealed or encrypted, not both: the option asked for last is the one used.
+
+```rust
+use vault_lib::{Error, Vault};
+
+let vault = Vault::new();
+match vault.entry("root.key").sealed().private().insert(vec![0x42u8; 32]) {
+    // Sealed, and only ever matched against or derived from.
+    Ok(()) => assert!(vault.matches("root.key", [0x42u8; 32])?),
+    // A platform that cannot seal says so and stores nothing.
+    Err(Error::SealUnsupported) => assert!(!vault.contains("root.key")),
+    Err(other) => return Err(other),
+}
+```
+
+An encrypted entry needs a cipher, which the vault is given once. The crate has none of its own;
+[`Cipher`](#cipher-and-ciphererror) shows ChaCha20-Poly1305 in twenty lines.
+
+```rust
+use vault_lib::Vault;
+
+// `ChaCha` is the cipher from the `Cipher` section, holding a key of its own.
+let vault = Vault::builder().cipher(ChaCha(key)).build();
+vault.entry("card.number").encrypted().insert("4111 1111 1111 1111")?;
+
+let last_four = vault.with("card.number", |card: &str| card[15..].to_owned())?;
+assert_eq!(last_four, "1111");
+```
+
+A secret that is already a `Secret` moves into its new form without a copy being left behind: the
+bytes are moved to pages of their own or encrypted, and the memory they came from is wiped.
+[`take`](#removing) gives back an ordinary `Secret`, opened or decrypted for good. A derived key
+can be kept either way too: `vault.entry("cookie.key").sealed().derive("master.key", "cookie signing v1", 32)`.
+
+Errors, when the entry is stored:
+
+| Option | Error | When |
+|---|---|---|
+| `sealed()` | `SealUnsupported` | The platform or build cannot take access away from memory. |
+| `sealed()` | `SealFailed` | It can, and the operating system refused this time. |
+| `sealed()` | `LockRefused` | A strict vault on Windows, where a sealed page is not locked in RAM. |
+| `encrypted()` | `NoCipher` | The vault was not given a cipher. |
+| `encrypted()` | `NotBytes` | The secret is not text or bytes. |
+| `encrypted()` | `Cipher` | The cipher failed. |
+
+A read of an encrypted entry returns `Cipher` if the cipher fails then, and a read of a sealed
+one `SealFailed` if the system will not open the pages. A one-time entry is used up by a read
+that fails this way, as it is by one that succeeds.
+
+The limits are those of [`Sealed`](#sealedt) and [`Encrypted`](#encryptedc). A sealed entry is
+open to every thread while any reader or guard is inside. An encrypted entry's key is in the same
+process, and the store of a saved entry is handed the secret's own bytes, not the ciphertext.
 
 ### Reading
 
@@ -906,6 +1001,23 @@ the vault's [`Store`](#store). `remove` takes it out of memory and leaves the st
 `load` brings a secret back from the store as `SecretBytes`, replacing any entry of that name.
 `erase` removes it from both.
 
+To bring a secret back with options, finish an entry with `load` in place of `insert`:
+
+```rust
+use std::time::Duration;
+
+vault
+    .entry("root.key")
+    .private()
+    .sealed()
+    .expires_in(Duration::from_secs(3600))
+    .load()?;
+```
+
+That form follows the entry's options, so it fails with `AlreadyExists` if the name is taken and
+`replace()` was not asked for. `saved()` changes nothing there: the secret is in the store
+already.
+
 Errors: `NoStore` if the vault has no store, `Store` if the store failed, and from `load`,
 `NotFound` if the store has nothing under that name.
 
@@ -955,6 +1067,10 @@ A secret borrowed from the vault, from `Vault::get` or `Handle::get`. Read it wi
 While a guard lives its secret stays in memory, even if the entry is removed or runs out of time
 meanwhile, so keep one only for as long as the work needs. A guard on a one-time entry owns the
 secret: the entry is gone from the vault as soon as the guard exists.
+
+A guard on a [sealed entry](#sealed-and-encrypted-entries) keeps its pages open, to every thread,
+until the guard is dropped, and a guard on an encrypted entry holds a decrypted copy of its own.
+For those entries `with` keeps the exposure shortest.
 
 ### `Scope`
 
@@ -1191,6 +1307,7 @@ pub enum Error {
     Store,
     NoStore,
     NoKdf,
+    NoCipher,
     SealUnsupported,
     SealFailed,
     Cipher,
@@ -1207,15 +1324,16 @@ pub enum Error {
 | `Expired` | The first use of a timed entry after its time ran out | `expired` |
 | `Private` | Fetching a private entry | `private` |
 | `WrongType` | Fetching an entry as another type than it holds | `wrong_type` |
-| `NotBytes` | `matches`, `derive` or `saved()` on an entry that is not text or bytes | `not_bytes` |
+| `NotBytes` | `matches`, `derive`, `saved()` or `encrypted()` on an entry that is not text or bytes | `not_bytes` |
 | `InUse` | `Vault::take` while another thread was reading the entry | `in_use` |
 | `Kdf` | The key derivation function failed | `kdf` |
 | `Store` | The secret store failed | `store` |
 | `NoStore` | `saved()`, `load` or `erase` on a vault with no store | `no_store` |
 | `NoKdf` | `derive` on a vault with no key derivation function | `no_kdf` |
-| `SealUnsupported` | `Sealed::new` on a platform or build that cannot take access away from memory | `seal_unsupported` |
+| `NoCipher` | An `encrypted()` entry in a vault with no cipher | `no_cipher` |
+| `SealUnsupported` | `Sealed::new`, or a `sealed()` entry, on a platform or build that cannot take access away from memory | `seal_unsupported` |
 | `SealFailed` | The operating system refused to change the access of a sealed secret's pages | `seal_failed` |
-| `Cipher` | The cipher of an `Encrypted` failed, or the encrypted bytes no longer pass its check | `cipher` |
+| `Cipher` | The cipher of an `Encrypted` or of an encrypted entry failed, or the encrypted bytes no longer pass its check | `cipher` |
 
 `Error` is `Copy`, implements `Display`, and with `std` implements `std::error::Error`. `code()`
 returns a short stable name for logs and metrics. No error carries any part of a secret.
@@ -1297,6 +1415,10 @@ What a vault entry can be made from: the bound on `Vault::insert`, `Vault::scope
 `EntryBuilder` forms. `Value` is the type the entry is read back as. The table under
 [Adding entries](#adding-entries) lists what implements it. It cannot be implemented outside the
 crate.
+
+For secrets it is implemented three times: for `Secret<T>` of a sized `T`, for `Secret<[T]>` and
+for `Secret<str>`. A generic function that passes a secret on to the vault should ask for
+`impl IntoEntry`, not for `Secret<T>` with `T: ?Sized`.
 
 ### `Sources`
 
